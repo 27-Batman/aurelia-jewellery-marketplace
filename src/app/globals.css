@@ -1,0 +1,65 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html { scroll-behavior: smooth; -webkit-tap-highlight-color: transparent; }
+  body { @apply bg-white text-ink font-sans antialiased; font-feature-settings: 'tnum' 0; }
+  h1, h2, h3, h4 { @apply font-serif font-medium tracking-tight; text-wrap: balance; }
+  ::selection { background: #E3CFA2; color: #14110F; }
+  :focus-visible { outline: 2px solid #C6A15B; outline-offset: 3px; }
+  button, a, [role='button'] { cursor: pointer; touch-action: manipulation; }
+}
+
+@layer components {
+  .wrap { @apply mx-auto w-full max-w-page px-5 sm:px-6 lg:px-10; }
+  .eyebrow { @apply text-[11px] font-medium uppercase tracking-[0.28em] text-muted; }
+  .price { font-variant-numeric: tabular-nums; }
+
+  /* Buttons: a soft light sweep crosses the button on hover */
+  .btn {
+    @apply relative inline-flex min-h-[46px] items-center justify-center gap-2 overflow-hidden px-7 py-3 text-[11.5px] font-medium uppercase tracking-[0.2em] transition-[color,background-color,border-color,transform] duration-300 ease-lux active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn::after {
+    content: ''; position: absolute; inset: 0; transform: translateX(-120%) skewX(-20deg);
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.35), transparent);
+    transition: transform 0.7s cubic-bezier(0.22, 1, 0.36, 1); pointer-events: none;
+  }
+  .btn:hover::after { transform: translateX(120%) skewX(-20deg); }
+  .btn-dark { @apply btn bg-ink text-white hover:bg-noir; }
+  .btn-gold { @apply btn bg-gold text-noir hover:bg-gold-light; }
+  .btn-line { @apply btn border border-ink/25 text-ink hover:border-ink hover:bg-ink hover:text-white; }
+  .btn-light { @apply btn bg-white text-noir hover:bg-gold-pale; }
+  .btn-ghost-light { @apply btn border border-white/50 text-white hover:border-white hover:bg-white hover:text-noir; }
+
+  .field { @apply min-h-[46px] w-full border border-ink/20 bg-white px-3.5 py-2.5 text-[15px] outline-none transition-colors placeholder:text-muted/70 focus:border-gold; }
+  .label { @apply mb-1.5 block text-[11px] uppercase tracking-[0.16em] text-muted; }
+  .chip { @apply inline-flex min-h-[36px] items-center border border-ink/15 px-3.5 py-1.5 text-[11px] uppercase tracking-[0.14em] text-ink/80 transition-colors duration-200 hover:border-ink; }
+  .chip-on { @apply border-ink bg-ink text-white hover:border-ink; }
+
+  /* Animated champagne-gold text */
+  .text-gold-shimmer {
+    background: linear-gradient(110deg, #9A7A36 0%, #E3CFA2 25%, #C6A15B 50%, #F4EBD8 62%, #9A7A36 100%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+    @apply animate-shimmer;
+  }
+  /* Thin gold rule used as a section ornament */
+  .rule-gold { height: 1px; background: linear-gradient(90deg, transparent, #C6A15B, transparent); }
+  /* Diagonal light sweep over product images on hover */
+  .sheen { position: relative; }
+  .sheen::after {
+    content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 2;
+    background: linear-gradient(115deg, transparent 35%, rgba(255,255,255,0.28) 50%, transparent 65%);
+    transform: translateX(-110%); transition: transform 1s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .group:hover .sheen::after { transform: translateX(110%); }
+  .grain::before {
+    content: ''; position: absolute; inset: 0; pointer-events: none; opacity: 0.06; z-index: 1;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

@@ -1,0 +1,543 @@
+// Data model for the marketplace. ADMIN = super admin; VENDOR = shop manager (manages the shops they own).
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  VENDOR
+  ADMIN
+}
+
+enum ShopStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PACKED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentMethod {
+  ESEWA
+  KHALTI
+  BANK_TRANSFER
+  COD
+}
+
+// ---------------------------------------------------------------- Subscriptions
+// Phase: subscriptions & entitlements (see docs/SUBSCRIPTION_LIFECYCLE.md).
+// IMPORTANT: the physical tables are created by
+// docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql — a review artifact
+// that has NOT been executed (migration execution requires separate approval).
+// Reads/writes in src/lib/subscription.ts are capability-guarded
+// (information_schema probe) so the app runs identically before that migration.
+
+// The NINE agreed lifecycle states, in migration enum order (label order is
+// asserted by checks + the artifact's pg_enum guard).
+//
+//   FREE          implicit: shop exists, no Subscription row (documented choice);
+//                 also set explicitly by choose_free / a rejected first payment.
+//   TRIALING      one-time 14-day Professional trial.
+//   PENDING       payment submitted, awaiting verification — plan NOT active yet.
+//   ACTIVE        paid and inside the current period.
+//   PAST_DUE      periodEnd lapsed, no successful renewal; the seven-day
+//                 failed-renewal grace is open (graceEnd = periodEnd + 7d) and
+//                 full entitlements are RETAINED.
+//   GRACE_PERIOD  a renewal attempt FAILED while overdue — an explicit seven-day
+//                 grace opened from the failure time (distinct from PAST_DUE by
+//                 cause: a recorded decline/rejection).
+//   CANCELLED     vendor cancelled at period end and the period lapsed.
+//   EXPIRED       graceEnd passed — entitlements fall back to Free; data kept.
+//   SUSPENDED     Super Admin cut-off — vendor WRITES blocked, reads and every
+//                 row untouched; leaves only by admin action.
+//
+// EXPIRED/CANCELLED/FREE shops keep every row and URL — they fall back to the
+// Free plan, never to deletion. The migration artifact also carries CHECK
+// constraints Prisma cannot express (non-negative prices/amounts/limits,
+// coversMonths 1..12) — see PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql v2.
+enum SubscriptionStatus {
+  FREE
+  TRIALING
+  PENDING
+  ACTIVE
+  PAST_DUE
+  GRACE_PERIOD
+  CANCELLED
+  EXPIRED
+  SUSPENDED
+}
+
+// Payment review state. Activation ALWAYS flows through a verified row here —
+// never a browser callback. `provider` is free-form config ("manual", gateway id);
+// no provider is hardcoded in logic.
+enum PaymentStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+// Super Admin–controlled plan definition. `code` is the stable identifier used by
+// entitlement logic and APIs; `name` is display-only. Prices are NPR whole rupees;
+// annual billing is intentionally not modelled yet.
+model Plan {
+  id           String   @id @default(cuid())
+  code         String   @unique // "free" | "growth" | "professional"
+  name         String
+  description  String?
+  priceMonthly Int      @default(0)
+  currency     String   @default("NPR")
+  active       Boolean  @default(true)
+  sortOrder    Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @default(now()) @updatedAt
+  features     PlanFeature[]
+  subscriptions Subscription[]
+  payments     SubscriptionPayment[]
+}
+
+// One row per entitlement key per plan (normalized — no JSON blobs).
+// Boolean keys use `enabled`; *_limit keys use `enabled` + `limitValue`
+// (enabled=true & limitValue=null → unlimited).
+model PlanFeature {
+  id         String   @id @default(cuid())
+  planId     String
+  plan       Plan     @relation(fields: [planId], references: [id], onDelete: Cascade)
+  key        String // stable key from src/lib/entitlements.ts ENTITLEMENT_KEYS
+  enabled    Boolean  @default(true)
+  limitValue Int?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @default(now()) @updatedAt
+
+  @@unique([planId, key])
+}
+
+// One subscription per Shop (shopId @unique). A shop with NO row is implicitly
+// Free/ACTIVE (materialized lazily on trial/payment/admin assignment) — the
+// virtual row never blocks existing behaviour.
+model Subscription {
+  id                String             @id @default(cuid())
+  shopId            String             @unique
+  shop              Shop               @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  planId            String
+  plan              Plan               @relation(fields: [planId], references: [id])
+  status            SubscriptionStatus
+  // One-time trial eligibility (shop-scoped; owner-wide check is a query over
+  // their shops inside a row-locked transaction — see startTrial()).
+  trialUsed         Boolean            @default(false)
+  periodStart       DateTime?
+  periodEnd         DateTime? // NULL = permanent (Free plan)
+  graceEnd          DateTime? // set when the period lapses into PAST_DUE
+  cancelAtPeriodEnd Boolean            @default(false)
+  startedAt         DateTime           @default(now())
+  updatedAt         DateTime           @default(now()) @updatedAt
+
+  payments SubscriptionPayment[]
+
+  @@index([status])
+}
+
+// One-time payment record for both manual (vendor submits, admin verifies) and
+// automatic (gateway webhook, signature-verified) flows.
+//
+// RELATIONSHIP DESIGN (reviewed in the v2 report, §6):
+//  - `shopId` stays the primary scoping key: a payment can arrive before the
+//    shop's Subscription row exists (lazy materialisation), and it must cascade
+//    away with the shop.
+//  - `subscriptionId` (NULLABLE) links the payment to the Subscription it
+//    renewed/created once that row exists; it is backfilled on activation, so
+//    history is never lost and never blocks the lazy-first-payment case.
+//  - `planId` is a SNAPSHOT of the plan the money bought (a later downgrade must
+//    not rewrite history), and `periodStart`/`periodEnd` record the exact billing
+//    period that payment covered — renewals and plan changes stay auditable.
+//
+// `externalEventId` @unique is the idempotency key for duplicate gateway
+// callbacks; `idempotencyKey` @unique deduplicates retried vendor submissions.
+model SubscriptionPayment {
+  id              String        @id @default(cuid())
+  shopId          String
+  shop            Shop          @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  subscriptionId  String? // NULL until the Subscription row exists / is activated
+  subscription    Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  planId          String // plan SNAPSHOT at submission/creation
+  plan            Plan          @relation(fields: [planId], references: [id])
+  periodStart     DateTime? // billing period this payment covered (NULL if not yet applied)
+  periodEnd       DateTime?
+  amount          Int // NPR whole rupees (CHECK >= 0 in the migration artifact)
+  currency        String        @default("NPR")
+  provider        String // "manual" or a configured gateway id — never hardcoded in logic
+  reference       String? // vendor-supplied bank ref / gateway transaction id
+  coversMonths    Int           @default(1) // annual billing deferred → UI/API only ever send 1 (CHECK 1..12)
+  status          PaymentStatus @default(PENDING)
+  externalEventId String?       @unique // gateway event id → duplicate callbacks are no-ops
+  idempotencyKey  String?       @unique // client retry key for manual submissions
+  note            String?
+  submittedBy     String? // user id for manual submissions
+  verifiedBy      String? // admin user id
+  verifiedAt      DateTime?
+  rejectedAt      DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @default(now()) @updatedAt
+
+  @@index([shopId, status])
+  @@index([subscriptionId])
+}
+
+// Subscription event history = the administrative audit log (actor records who:
+// "system" | "admin:<id>" | "vendor:<id>" | "gateway:<provider>").
+model SubscriptionEvent {
+  id        String   @id @default(cuid())
+  shopId    String
+  shop      Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  type      String // trial_started | plan_assigned | payment_submitted | payment_verified | ...
+  actor     String
+  detail    Json?
+  createdAt DateTime @default(now())
+
+  @@index([shopId, createdAt])
+  @@index([type])
+}
+
+// Super Admin entitlement override per shop+key. Row presence = full override
+// (enabled + optional limit); expiresAt lets an override be a temporary grant.
+model EntitlementOverride {
+  id         String    @id @default(cuid())
+  shopId     String
+  shop       Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  key        String
+  enabled    Boolean   @default(true)
+  limitValue Int? // for *_limit keys; null with enabled=true → unlimited
+  expiresAt  DateTime?
+  updatedBy  String?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @default(now()) @updatedAt
+
+  @@unique([shopId, key])
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  name      String?
+  phone     String?
+  role      Role     @default(CUSTOMER)
+  passwordHash String?
+  createdAt DateTime @default(now())
+  shops     Shop[]
+  orders    Order[]
+  wishlist  Wishlist[]
+  reviews   Review[]
+  mediaAssets MediaAsset[]
+}
+
+model Shop {
+  id           String     @id @default(cuid())
+  slug         String     @unique
+  name         String
+  tagline      String?
+  about        String?
+  address      String
+  city         String
+  district     String
+  phone        String
+  email        String
+  registration String?
+  panVat       String?
+  logoUrl      String?
+  coverUrl     String?
+  hours        String[]
+  rating       Float      @default(0)
+  reviewCount  Int        @default(0)
+  since        Int        @default(2020)
+  categorySlugs String[]
+  collections  String[]
+  policies     String[]
+  sampleReviews Json?
+  status       ShopStatus @default(PENDING)
+  verified     Boolean    @default(false)
+  createdAt    DateTime   @default(now())
+  ownerId      String
+  owner        User       @relation(fields: [ownerId], references: [id])
+  products     Product[]
+  reviews      Review[]
+  metalRates   MetalRate[]
+  orderItems   OrderItem[]
+  branches     Branch[]
+  mediaAssets  MediaAsset[]
+  subscription Subscription?
+  subscriptionPayments SubscriptionPayment[]
+  subscriptionEvents   SubscriptionEvent[]
+  entitlementOverrides EntitlementOverride[]
+}
+
+// A physical branch of a shop. Products and order items can be tied to a branch.
+model Branch {
+  id        String      @id @default(cuid())
+  shopId    String
+  shop      Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  name      String
+  address   String
+  city      String
+  phone     String?
+  createdAt DateTime    @default(now())
+  products  Product[]
+  orderItems OrderItem[]
+
+  @@index([shopId])
+}
+
+model Category {
+  id       String    @id @default(cuid())
+  slug     String    @unique
+  name     String
+  image    String?
+  blurb    String?
+  sortOrder Int      @default(0)
+  products Product[]
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  description String
+  price       Int
+  material    String
+  purity      String
+  weightGrams Decimal  @db.Decimal(8, 2)
+  stone       String?
+  sizes       String[]
+  stock       Int      @default(0)
+  collection  String?
+  images      String[]
+  compareAt   Int?
+  badge       String?
+  rating      Float    @default(0)
+  reviewCount Int      @default(0)
+  popularity  Int      @default(0)
+  sortOrder   Int      @default(0)
+  published   Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  shopId      String
+  shop        Shop     @relation(fields: [shopId], references: [id])
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id])
+  branchId    String?
+  branch      Branch?  @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  reviews     Review[]
+  wishlist    Wishlist[]
+  orderItems  OrderItem[]
+
+  @@index([shopId])
+  @@index([categoryId])
+}
+
+model MetalRate {
+  id        String   @id @default(cuid())
+  shopId    String
+  shop      Shop     @relation(fields: [shopId], references: [id])
+  metal     String
+  perGram   Int
+  updatedAt DateTime @default(now())
+
+  @@unique([shopId, metal])
+}
+
+model Order {
+  id        String        @id @default(cuid())
+  number    String        @unique
+  userId    String?
+  user      User?         @relation(fields: [userId], references: [id])
+  payment   PaymentMethod
+  status    OrderStatus   @default(PENDING)
+  total     Int
+  address   Json
+  createdAt DateTime      @default(now())
+  items     OrderItem[]
+}
+
+// One order can contain items from several shops; each shop fulfils its own items.
+model OrderItem {
+  id        String      @id @default(cuid())
+  orderId   String
+  order     Order       @relation(fields: [orderId], references: [id])
+  productId String
+  product   Product     @relation(fields: [productId], references: [id])
+  shopId    String
+  shop      Shop        @relation(fields: [shopId], references: [id])
+  branchId  String?
+  branch    Branch?     @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  size      String?
+  qty       Int
+  price     Int
+  status    OrderStatus @default(PENDING)
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  rating    Int
+  text      String
+  createdAt DateTime @default(now())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  shopId    String?
+  shop      Shop?    @relation(fields: [shopId], references: [id])
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id])
+}
+
+model Wishlist {
+  userId    String
+  user      User    @relation(fields: [userId], references: [id])
+  productId String
+  product   Product @relation(fields: [productId], references: [id])
+
+  @@id([userId, productId])
+}
+
+enum ApplicationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+// Shop registration requests, reviewed by an admin before a Shop is created.
+model ShopApplication {
+  id           String            @id @default(cuid())
+  ownerName    String
+  shopName     String
+  email        String
+  phone        String
+  address      String
+  city         String
+  district     String
+  registration String
+  panVat       String?
+  files        Json?
+  status       ApplicationStatus @default(PENDING)
+  createdAt    DateTime          @default(now())
+  // Phase 2 draft lifecycle: NULL = draft (hidden from the admin queue), set = submitted.
+  // The legacy immediate-submit paths backfill this with createdAt at insert time.
+  submittedAt          DateTime?
+  // SHA-256 of the anonymous upload ticket; cleared (one-way) when the draft is finalized.
+  uploadTicketHash     String?
+  uploadTicketExpiresAt DateTime?
+  assets               MediaAsset[]
+}
+
+// Homepage / collections page cards, managed by the super admin.
+model Collection {
+  id        String @id @default(cuid())
+  slug      String @unique
+  name      String
+  blurb     String?
+  image     String?
+  sortOrder Int    @default(0)
+}
+
+// Editable site content (home page images and testimonials), managed by the super admin.
+model SiteContent {
+  key   String @id
+  value Json
+}
+
+// Phase 3 SEO: one row per managed page or entity (`product:<slug>`, `shop:<slug>`,
+// `category:<slug>`, `collection:<slug>`, `page:<route>`). A NULL field means "no
+// override here" and falls through field-by-field to the automatic entity values,
+// then to `seo:global` in SiteContent, then to the layout defaults.
+// IMPORTANT: the physical table is created by docs/migrations/PHASE_3_SEO_MIGRATION_REVIEW.sql,
+// which is a review artifact and has NOT been executed. Reads/writes in src/lib/seo-store.ts
+// are capability-guarded (information_schema probe) so the app runs identically before the migration.
+model SeoMeta {
+  key           String   @id
+  title         String?
+  description   String?
+  canonical     String?
+  robots        String?
+  ogImage       String?
+  ogTitle       String?
+  ogDescription String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+enum MediaStatus {
+  ACTIVE         // normal, referenceable, deletable
+  PENDING_DELETE // blocked from new references, awaiting final recheck + object removal
+  DELETED        // tombstone: object gone, row retained for audit/reconciliation
+}
+
+// Phase 2 media library. Every public object is either a user upload (uploadedBy set)
+// or belongs to an approved shop (shopId set); anonymous uploads exist only while the
+// application is pending (bucket="documents", uploadedBy=NULL, shopApplicationId set).
+model MediaAsset {
+  id       String @id @default(cuid())
+  bucket   String // "media" (public) | "documents" (private)
+  path     String // server-generated object key, never derived from client input
+  url      String? // public URL for bucket="media"; NULL for private documents
+  filename String // sanitized original client name (metadata only)
+  mime     String // sniffed from magic bytes, not the client header
+  bytes    Int
+  width    Int? // from image header/decode; NULL for documents
+  height   Int?
+  alt      String? // admin/vendor-editable alt text
+
+  // Ownership: uploadedBy IS NULL <=> shopApplicationId IS NOT NULL (anonymous upload).
+  shopId            String?
+  shop              Shop?            @relation(fields: [shopId], references: [id], onDelete: SetNull)
+  shopApplicationId String?
+  shopApplication   ShopApplication? @relation(fields: [shopApplicationId], references: [id], onDelete: SetNull)
+  uploadedBy        String?
+  uploader          User?            @relation(fields: [uploadedBy], references: [id], onDelete: SetNull)
+
+  // Application file role: "logo" | "cover" | "document" (NULL for ordinary uploads).
+  role String?
+
+  // Lifecycle (soft delete + retryable object removal).
+  status         MediaStatus @default(ACTIVE)
+  statusReason   String?
+  deleteAttempts Int         @default(0)
+  lastDeleteError String?
+  deletedAt      DateTime?
+
+  // Promotion: a public copy of an application logo/cover. Unique source => idempotent.
+  promotedFromId String? @unique
+  promotedAt     DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@unique([bucket, path])
+  @@index([shopId])
+  @@index([shopApplicationId])
+  @@index([uploadedBy])
+  @@index([status])
+}
+
+// DB-backed upload reservation: the atomic gate for the per-application file/byte caps.
+// Plain string keys (no FK) on purpose: reservations are ephemeral and are swept when
+// expired; the authoritative row lock is taken explicitly on ShopApplication/Shop.
+model UploadReservation {
+  id               String    @id @default(cuid())
+  shopApplicationId String?  // anonymous registration flow
+  shopId           String?   // vendor flow
+  bytes            Int
+  createdAt        DateTime  @default(now())
+  expiresAt        DateTime  // createdAt + 15 min; swept by scripts/media-reconcile.ts
+
+  @@index([shopApplicationId])
+  @@index([shopId])
+  @@index([expiresAt])
+}
