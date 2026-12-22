@@ -1,0 +1,620 @@
+/* Subscription & entitlement unit checks: key registry, plan/override resolution,
+   limit arithmetic, the lifecycle state machine, webhook signature verification,
+   the subscription zod schemas, plus source scans (schema shape vs the migration
+   artifact, route guards, enforcement gates, dashboards wiring, review-only
+   artifact, no hardcoded payment provider, no secret values, no vendor-data
+   deletion, no annual billing).
+   Pure functions + file reads only — no database, no HTTP, no .env.local.
+   Run: npx tsx scripts/checks-subscriptions.ts */
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  APPROVED_PLAN_MATRIX,
+  APPROVED_PRICES,
+  ENTITLEMENT_KEYS,
+  ENTITLEMENT_LABELS,
+  FREE_ENTITLEMENTS,
+  FREE_PLAN_CODE,
+  GRACE_DAYS,
+  LIMIT_KEYS,
+  PAID_PERIOD_DAYS,
+  SUBSCRIPTION_STATUSES,
+  TRIAL_DAYS,
+  TRIAL_PLAN_CODE,
+  checkLimit,
+  entitlementApplies,
+  freeEntitlements,
+  gateAllows,
+  hasEntitlement,
+  isEntitlementKey,
+  isFallbackStatus,
+  isSuspended,
+  nextSubscriptionState,
+  openFailedRenewalGrace,
+  periodEndFrom,
+  resolveEntitlements,
+  trialEnd,
+  type EntitlementMap,
+  type SubscriptionStatusName,
+} from '../src/lib/entitlements';
+import {
+  MIN_WEBHOOK_SECRET_LENGTH,
+  autoActivates,
+  paymentWebhookSchema,
+  signPayload,
+  verifyWebhookSignature,
+} from '../src/lib/payment-webhook';
+import { adminSubscriptionSchema, vendorSubscriptionSchema, planUpdateSchema } from '../src/lib/admin-schemas';
+
+type Result = { name: string; ok: boolean; detail: string };
+const results: Result[] = [];
+const check = (name: string, ok: boolean, detail = '') => results.push({ name, ok, detail });
+
+const read = (rel: string) => readFileSync(join(process.cwd(), rel), 'utf8');
+
+// ---------------------------------------------------------------- fixtures
+
+const D0 = new Date('2026-01-01T00:00:00.000Z');
+const days = (n: number) => new Date(D0.getTime() + n * 86_400_000);
+
+const proFeatures = () =>
+  ENTITLEMENT_KEYS.map((key) => ({
+    key,
+    enabled: true,
+    limitValue: LIMIT_KEYS.includes(key as never)
+      ? key === 'media.storage_limit' ? 20_480 : 100
+      : null,
+  }));
+
+const overrides = (
+  rows: { key: string; enabled: boolean; limitValue: number | null; expiresAt: Date | null }[],
+) => rows;
+
+function main() {
+  // ------------------------------------------------------------ registry
+  check('registry: exactly 19 stable entitlement keys (v2 approved matrix)',
+    ENTITLEMENT_KEYS.length === 19 && new Set(ENTITLEMENT_KEYS).size === 19);
+  check('registry: 8 limit keys (*_limit or *.limit)', LIMIT_KEYS.length === 8 &&
+    LIMIT_KEYS.every((k) => k.endsWith('_limit') || k.endsWith('.limit')) &&
+    ['products.published_limit', 'media.storage_limit', 'seo.redirect_limit', 'staff.seat_limit',
+     'branches.limit', 'landingpages.limit', 'homepagesections.limit', 'seo.pages_limit']
+      .every((k) => LIMIT_KEYS.includes(k as never)));
+  check('registry: isEntitlementKey accepts known / rejects unknown',
+    isEntitlementKey('seo.advanced') && isEntitlementKey('branches.limit') &&
+    !isEntitlementKey('seo.robotstxt') && !isEntitlementKey(''));
+  check('registry: every key has a human label',
+    ENTITLEMENT_KEYS.every((k) => ENTITLEMENT_LABELS[k]?.length > 0));
+  check('registry: free/growth codes + trial plan constants',
+    FREE_PLAN_CODE === 'free' && TRIAL_PLAN_CODE === 'professional' &&
+    TRIAL_DAYS === 14 && GRACE_DAYS === 7 && PAID_PERIOD_DAYS === 30);
+
+  // ------------------------------------------- the APPROVED plan matrix (v2)
+  const MATRIX_EXPECTED: Record<string, Record<string, [boolean, number | null]>> = {
+    free: {
+      'products.published_limit': [true, 30], 'branches.limit': [true, 1],
+      'landingpages.limit': [false, 0], 'homepagesections.limit': [true, 4],
+      'media.storage_limit': [true, 500], 'seo.pages_limit': [false, 0],
+      'seo.redirect_limit': [false, 0], 'staff.seat_limit': [false, 0],
+      'seo.advanced': [false, null], 'domains.custom': [false, null],
+      'analytics.advanced': [false, null], 'integrations.search_console': [false, null],
+      'storefront.advanced': [false, null],
+    },
+    growth: {
+      'products.published_limit': [true, 250], 'branches.limit': [true, 3],
+      'landingpages.limit': [true, 5], 'homepagesections.limit': [true, 10],
+      'media.storage_limit': [true, 5_120], 'seo.pages_limit': [true, 250],
+      'seo.redirect_limit': [true, 50], 'staff.seat_limit': [true, 2],
+      'seo.advanced': [true, null], 'domains.custom': [false, null],
+      'analytics.advanced': [false, null], 'integrations.search_console': [false, null],
+      'storefront.advanced': [false, null],
+    },
+    professional: {
+      'products.published_limit': [true, 1_000], 'branches.limit': [true, 10],
+      'landingpages.limit': [true, 20], 'homepagesections.limit': [true, null],
+      'media.storage_limit': [true, 20_480], 'seo.pages_limit': [true, 1_000],
+      'seo.redirect_limit': [true, 500], 'staff.seat_limit': [true, 10],
+      'seo.advanced': [true, null], 'domains.custom': [true, null],
+      'analytics.advanced': [true, null], 'integrations.search_console': [true, null],
+      'storefront.advanced': [true, null],
+    },
+  };
+  const matrixBad: string[] = [];
+  type MatrixCell = { enabled: boolean; limit: number | null };
+  const matrixRow = (plan: string): Record<string, MatrixCell | undefined> =>
+    (APPROVED_PLAN_MATRIX[plan] ?? {}) as Record<string, MatrixCell | undefined>;
+  for (const [plan, keys] of Object.entries(MATRIX_EXPECTED)) {
+    const row = matrixRow(plan);
+    if (!APPROVED_PLAN_MATRIX[plan]) { matrixBad.push(`${plan}: missing`); continue; }
+    for (const [key, [enabled, limit]] of Object.entries(keys)) {
+      const v = row[key];
+      if (!v || v.enabled !== enabled || v.limit !== limit) {
+        matrixBad.push(`${plan}.${key}: expected ${enabled}/${limit}, got ${JSON.stringify(v)}`);
+      }
+    }
+  }
+  check('matrix: approved values (published/branches/staff/media/landing/homepage/SEO pages/redirects)',
+    matrixBad.length === 0, matrixBad.join('; '));
+  check('matrix: approved monthly prices unchanged (0 / 1499 / 3499)',
+    APPROVED_PRICES.free === 0 && APPROVED_PRICES.growth === 1_499 && APPROVED_PRICES.professional === 3_499);
+  check('matrix: every plan row covers all 19 keys',
+    Object.keys(APPROVED_PLAN_MATRIX).sort().join(',') === 'free,growth,professional' &&
+    Object.values(APPROVED_PLAN_MATRIX).every((row) => Object.keys(row).length === 19));
+  check('matrix: enabled counts per plan = 8 / 15 / 19',
+    (() => {
+      const c = Object.fromEntries(Object.entries(APPROVED_PLAN_MATRIX).map(
+        ([code, row]) => [code, Object.values(row).filter((v) => v.enabled).length]));
+      return c.free === 8 && c.growth === 15 && c.professional === 19;
+    })());
+  check('matrix: approved feature access preserved (SEO basic+advanced, analytics, search console, storefront, custom domain)',
+    ['seo.basic', 'analytics.basic'].every((k) => ['free', 'growth', 'professional']
+      .every((p) => matrixRow(p)[k]?.enabled === true)) &&
+    matrixRow('growth')['seo.advanced']?.enabled === true &&
+    matrixRow('professional')['analytics.advanced']?.enabled === true &&
+    matrixRow('professional')['integrations.search_console']?.enabled === true &&
+    matrixRow('professional')['storefront.advanced']?.enabled === true &&
+    matrixRow('professional')['domains.custom']?.enabled === true);
+
+  // ------------------------------------------------------------ free fallback + resolution
+  check('free: freeEntitlements() returns a deep copy (mutations cannot poison defaults)',
+    (() => { const a = freeEntitlements(); a['products.published_limit'].limit = 999;
+      return freeEntitlements()['products.published_limit'].limit === 30; })());
+  check('free: FREE_ENTITLEMENTS covers every registered key',
+    ENTITLEMENT_KEYS.every((k) => k in FREE_ENTITLEMENTS));
+  check('free: Free row = approved matrix (30 published / 500 MB / 1 branch / 4 sections, no advanced)',
+    FREE_ENTITLEMENTS['products.published_limit'].limit === 30 &&
+    FREE_ENTITLEMENTS['media.storage_limit'].limit === 500 && // stored in MB
+    FREE_ENTITLEMENTS['branches.limit'].limit === 1 &&
+    FREE_ENTITLEMENTS['homepagesections.limit'].limit === 4 &&
+    FREE_ENTITLEMENTS['landingpages.limit'].enabled === false &&
+    FREE_ENTITLEMENTS['seo.pages_limit'].enabled === false &&
+    !FREE_ENTITLEMENTS['seo.advanced'].enabled && !FREE_ENTITLEMENTS['domains.custom'].enabled &&
+    FREE_ENTITLEMENTS['products.manage'].enabled);
+
+  const empty = resolveEntitlements([], [], D0);
+  check('resolve: no features → exactly the Free defaults',
+    JSON.stringify(empty) === JSON.stringify(FREE_ENTITLEMENTS));
+
+  const pro = resolveEntitlements(proFeatures(), [], D0);
+  check('resolve: plan features replace Free defaults',
+    pro['products.published_limit'].limit === 100 && pro['seo.advanced'].enabled);
+
+  const partial = resolveEntitlements([{ key: 'products.published_limit', enabled: true, limitValue: 50 }], [], D0);
+  check('resolve: keys missing from the plan fall back to Free (never grant more)',
+    partial['products.published_limit'].limit === 50 && partial['media.storage_limit'].limit === 500);
+
+  const unknown = resolveEntitlements(
+    [{ key: 'evil.key', enabled: true, limitValue: null }, { key: 'products.manage', enabled: false, limitValue: null }],
+    [], D0);
+  check('resolve: unknown feature keys are ignored (cannot unlock anything)',
+    !('evil.key' in unknown) && unknown['products.manage'].enabled === false &&
+    unknown['storefront.basic'].enabled === true);
+
+  const withOv = resolveEntitlements([], overrides([
+    { key: 'domains.custom', enabled: true, limitValue: null, expiresAt: null },
+    { key: 'products.published_limit', enabled: true, limitValue: 500, expiresAt: null },
+  ]), D0);
+  check('resolve: permanent overrides grant + raise limits',
+    withOv['domains.custom'].enabled && withOv['products.published_limit'].limit === 500);
+
+  const expiredOv = resolveEntitlements([], overrides([
+    { key: 'domains.custom', enabled: true, limitValue: null, expiresAt: days(-1) },
+    { key: 'seo.advanced', enabled: true, limitValue: null, expiresAt: days(1) },
+  ]), D0);
+  check('resolve: expired overrides ignored, unexpired applied',
+    !expiredOv['domains.custom'].enabled && expiredOv['seo.advanced'].enabled);
+
+  const denyOv = resolveEntitlements(proFeatures(), overrides([
+    { key: 'products.manage', enabled: false, limitValue: null, expiresAt: null },
+  ]), D0);
+  check('resolve: an admin can DENY a granted key via override',
+    !denyOv['products.manage'].enabled && denyOv['seo.advanced'].enabled);
+
+  // ------------------------------------------------------------ limits
+  const limited: EntitlementMap = resolveEntitlements(
+    ENTITLEMENT_KEYS.map((key) => ({ key, enabled: true, limitValue: key === 'products.published_limit' ? 10 : null })),
+    [], D0);
+  check('limit: disabled key blocks', (() => {
+    const r = checkLimit(resolveEntitlements([], [], D0), 'seo.redirect_limit', 0);
+    return !r.allowed && r.remaining === 0;
+  })());
+  check('limit: unlimited (null) always allows', checkLimit(limited, 'media.storage_limit', 999_999).allowed);
+  check('limit: boundary is inclusive (9+1=10 passes)', checkLimit(limited, 'products.published_limit', 9, 1).allowed);
+  check('limit: one past the boundary fails (10+1)', !checkLimit(limited, 'products.published_limit', 10, 1).allowed);
+  check('limit: incoming bulk counted (8+3 > 10 fails)', !checkLimit(limited, 'products.published_limit', 8, 3).allowed);
+  check('limit: remaining math clamps at 0', checkLimit(limited, 'products.published_limit', 50).remaining === 0);
+
+  // ------------------------------------------------------------ role gate
+  check('gate: Super Admin never consults vendor entitlements',
+    !entitlementApplies('ADMIN') && gateAllows('ADMIN', null, 'domains.custom') &&
+    gateAllows('ADMIN', resolveEntitlements([], [], D0), 'domains.custom'));
+  check('gate: vendor honours the map', entitlementApplies('VENDOR') &&
+    gateAllows('VENDOR', limited, 'products.manage') &&
+    !gateAllows('VENDOR', resolveEntitlements([], [], D0), 'domains.custom'));
+  check('gate: pre-migration (null map) passes through for vendors', gateAllows('VENDOR', null, 'seo.advanced'));
+  check('gate: hasEntitlement reads enabled only',
+    hasEntitlement(limited, 'products.manage') && !hasEntitlement(resolveEntitlements([], [], D0), 'staff.manage'));
+
+  // ------------------------------------------------------------ state machine (9 agreed states)
+  check('lifecycle: exactly 9 states in the agreed order',
+    SUBSCRIPTION_STATUSES.length === 9 &&
+    SUBSCRIPTION_STATUSES.join(',') === 'FREE,TRIALING,PENDING,ACTIVE,PAST_DUE,GRACE_PERIOD,CANCELLED,EXPIRED,SUSPENDED');
+
+  const st = (over: Partial<{
+    status: SubscriptionStatusName; periodEnd: Date | null; graceEnd: Date | null; cancelAtPeriodEnd: boolean;
+  }>) => ({ status: 'ACTIVE' as SubscriptionStatusName, periodEnd: days(30), graceEnd: null, cancelAtPeriodEnd: false, ...over });
+
+  check('state: periodEnd null (Free) never moves',
+    JSON.stringify(nextSubscriptionState(st({ status: 'FREE', periodEnd: null }), days(999))) ===
+    JSON.stringify({ status: 'FREE', graceEnd: null }));
+  check('state: terminal CANCELLED / EXPIRED never move',
+    nextSubscriptionState(st({ status: 'CANCELLED', periodEnd: days(-99) }), days(0)).status === 'CANCELLED' &&
+    nextSubscriptionState(st({ status: 'EXPIRED', periodEnd: days(-99), graceEnd: days(-92) }), days(0)).status === 'EXPIRED');
+  check('state: SUSPENDED never moves (admin-set only, clock ignores it)',
+    nextSubscriptionState(st({ status: 'SUSPENDED', periodEnd: days(-999), graceEnd: days(-990) }), days(0)).status === 'SUSPENDED' &&
+    isSuspended('SUSPENDED') && !isSuspended('EXPIRED'));
+  check('state: future period unchanged (ACTIVE / TRIALING / PENDING stay)',
+    nextSubscriptionState(st({}), days(29)).status === 'ACTIVE' &&
+    nextSubscriptionState(st({ status: 'TRIALING' }), days(29)).status === 'TRIALING' &&
+    nextSubscriptionState(st({ status: 'PENDING', periodEnd: null }), days(29)).status === 'PENDING');
+  check('state: lapsed + cancelAtPeriodEnd → CANCELLED (no grace)',
+    nextSubscriptionState(st({ periodEnd: days(-1), cancelAtPeriodEnd: true }), days(0)).status === 'CANCELLED');
+  check('state: lapsed within the 7-day grace → PAST_DUE with graceEnd = periodEnd+7d',
+    (() => { const r = nextSubscriptionState(st({ periodEnd: days(-1) }), days(3));
+      return r.status === 'PAST_DUE' && r.graceEnd?.getTime() === days(6).getTime(); })());
+  check('state: PENDING with a lapsed period also falls into grace → EXPIRED',
+    nextSubscriptionState(st({ status: 'PENDING', periodEnd: days(-1) }), days(0)).status === 'PAST_DUE' &&
+    nextSubscriptionState(st({ status: 'PENDING', periodEnd: days(-30) }), days(0)).status === 'EXPIRED');
+  check('state: lapsed past grace → EXPIRED',
+    nextSubscriptionState(st({ periodEnd: days(-30) }), days(0)).status === 'EXPIRED');
+  check('state: PAST_DUE inside grace stays PAST_DUE',
+    nextSubscriptionState(st({ status: 'PAST_DUE', periodEnd: days(-2), graceEnd: days(5) }), days(0)).status === 'PAST_DUE');
+  check('state: PAST_DUE past graceEnd → EXPIRED',
+    nextSubscriptionState(st({ status: 'PAST_DUE', periodEnd: days(-2), graceEnd: days(-1) }), days(0)).status === 'EXPIRED');
+  check('state: failed renewal opens GRACE_PERIOD (7 days from the failure)',
+    (() => { const r = openFailedRenewalGrace(st({ status: 'PAST_DUE', periodEnd: days(-2), graceEnd: null }), days(0));
+      return r.status === 'GRACE_PERIOD' && r.graceEnd?.getTime() === days(7).getTime(); })());
+  check('state: GRACE_PERIOD keeps entitlements until graceEnd, then EXPIRED',
+    nextSubscriptionState(st({ status: 'GRACE_PERIOD', periodEnd: days(-3), graceEnd: days(4) }), days(0)).status === 'GRACE_PERIOD' &&
+    nextSubscriptionState(st({ status: 'GRACE_PERIOD', periodEnd: days(-3), graceEnd: days(-1) }), days(0)).status === 'EXPIRED');
+  check('state: an existing later graceEnd is never shortened by a new failure',
+    openFailedRenewalGrace(st({ status: 'PAST_DUE', periodEnd: days(-2), graceEnd: days(20) }), days(0)).graceEnd?.getTime() ===
+    days(20).getTime());
+  check('state: trial expiry path (TRIALING past end → PAST_DUE → EXPIRED)',
+    (() => { const t = nextSubscriptionState(st({ status: 'TRIALING', periodEnd: days(-1) }), days(0));
+      const e = nextSubscriptionState(st({ status: 'PAST_DUE', periodEnd: days(-30), graceEnd: days(-20) }), days(0));
+      return t.status === 'PAST_DUE' && e.status === 'EXPIRED'; })());
+  check('state: idempotent (second run on its own output changes nothing)',
+    (() => { const a = nextSubscriptionState(st({ periodEnd: days(-30) }), days(0));
+      const b = nextSubscriptionState({ ...st({ periodEnd: days(-30) }), ...a }, days(0));
+      return a.status === 'EXPIRED' && b.status === 'EXPIRED'; })());
+  check('state: FREE / EXPIRED / CANCELLED fall back to Free (data preserved rule)',
+    isFallbackStatus('FREE') && isFallbackStatus('EXPIRED') && isFallbackStatus('CANCELLED') &&
+    !isFallbackStatus('ACTIVE') && !isFallbackStatus('PAST_DUE') && !isFallbackStatus('GRACE_PERIOD') &&
+    !isFallbackStatus('TRIALING') && !isFallbackStatus('PENDING') && !isFallbackStatus('SUSPENDED'));
+
+  check('dates: trial = +14 days, paid period = +30 days (second arg = extra days)',
+    trialEnd(D0).getTime() === days(14).getTime() &&
+    periodEndFrom(D0).getTime() === days(30).getTime() &&
+    periodEndFrom(D0, 60).getTime() === days(60).getTime());
+
+  // ------------------------------------------------------------ webhook (pure)
+  const secret = 'test-secret-value-0123456789';
+  const body = JSON.stringify({ event_id: 'evt_12345678', shop_id: 's1', plan_code: 'growth', amount: 1499, currency: 'NPR', provider: 'gateway-x', status: 'succeeded' });
+  const sig = signPayload(body, secret);
+  check('webhook: signature format sha256=<hex>',
+    /^sha256=[0-9a-f]{64}$/.test(sig));
+  check('webhook: valid signature accepted', verifyWebhookSignature(body, sig, secret));
+  check('webhook: tampered body rejected', !verifyWebhookSignature(body + ' ', sig, secret));
+  check('webhook: wrong secret rejected', !verifyWebhookSignature(body, sig, 'another-secret-value-999999'));
+  check('webhook: missing header / missing secret / short secret rejected',
+    !verifyWebhookSignature(body, null, secret) && !verifyWebhookSignature(body, sig, null) &&
+    !verifyWebhookSignature(body, sig, 'short') &&
+    MIN_WEBHOOK_SECRET_LENGTH >= 16);
+  check('webhook: truncated header of same prefix rejected (length guard before timingSafeEqual)',
+    !verifyWebhookSignature(body, sig.slice(0, 20), secret));
+
+  const parsed = paymentWebhookSchema.safeParse(JSON.parse(body));
+  check('webhook: payload schema accepts a valid callback', parsed.success);
+  check('webhook: payload schema rejects bad currency / missing event id / bad status',
+    !paymentWebhookSchema.safeParse({ ...JSON.parse(body), currency: 'npr' }).success &&
+    !paymentWebhookSchema.safeParse({ ...JSON.parse(body), event_id: 'x' }).success &&
+    !paymentWebhookSchema.safeParse({ ...JSON.parse(body), status: 'processing' }).success &&
+    !paymentWebhookSchema.safeParse({ ...JSON.parse(body), amount: -1 }).success);
+
+  check('webhook: only succeeded + amount >= paid price auto-activates',
+    autoActivates({ status: 'succeeded', amount: 1499 }, 1499) &&
+    autoActivates({ status: 'succeeded', amount: 2000 }, 1499) &&
+    !autoActivates({ status: 'succeeded', amount: 1498 }, 1499) &&
+    !autoActivates({ status: 'failed', amount: 1499 }, 1499) &&
+    !autoActivates({ status: 'succeeded', amount: 500 }, 0));
+
+  // ------------------------------------------------------------ zod schemas
+  check('schema: vendor actions = trial | cancel | choose_free | submit_payment (no annual option)',
+    vendorSubscriptionSchema.options.length === 4 &&
+    vendorSubscriptionSchema.options.every((o) => 'action' in o.shape));
+  check('schema: submit_payment requires idempotency key ≥ 8 chars when present',
+    vendorSubscriptionSchema.safeParse({ action: 'submit_payment', shopId: 's', planCode: 'growth', amount: 1499, idempotencyKey: 'abc' }).success === false &&
+    vendorSubscriptionSchema.safeParse({ action: 'submit_payment', shopId: 's', planCode: 'growth', amount: 1499, idempotencyKey: 'abcdefgh' }).success);
+  check('schema: admin actions = assign_plan | suspend | unsuspend | verify_payment | reject_payment | set_override | clear_override',
+    adminSubscriptionSchema.options.length === 7);
+  check('schema: plan update accepts price 0 (Free) and rejects negative prices',
+    planUpdateSchema.safeParse({ code: 'free', priceMonthly: 0, features: [{ key: 'seo.basic', enabled: true, limit: null }] }).success &&
+    !planUpdateSchema.safeParse({ code: 'growth', priceMonthly: -1, features: [{ key: 'seo.basic', enabled: true, limit: null }] }).success);
+
+  // ------------------------------------------------------------ source scans: schema + artifact
+  const schemaSrc = read('prisma/schema.prisma');
+  const modelBlock = (name: string): string => {
+    const m = schemaSrc.match(new RegExp(`model ${name} \\{([\\s\\S]*?)\\n\\}`));
+    return m ? m[1] : '';
+  };
+  const scalarCount = (name: string): number =>
+    modelBlock(name).split('\n').filter((l) => {
+      const m = l.match(/^  \w+\s+\S+/);
+      if (!m) return false;
+      const type = (l.match(/^  \w+\s+(\S+)/) ?? [])[1] ?? '';
+      return !type.endsWith('[]') && !l.includes('@relation'); // skip relations
+    }).length;
+
+  check('schema: 6 subscription models present',
+    ['Plan', 'PlanFeature', 'Subscription', 'SubscriptionPayment', 'SubscriptionEvent', 'EntitlementOverride']
+      .every((m) => schemaSrc.includes(`model ${m} {`)));
+  check('schema: unique keys (plan code, shopId, externalEventId, idempotencyKey, planId+key, shopId+key)',
+    /code\s+String\s+@unique/.test(modelBlock('Plan')) &&
+    /shopId\s+String\s+@unique/.test(modelBlock('Subscription')) &&
+    /externalEventId String\?\s+@unique/.test(modelBlock('SubscriptionPayment')) &&
+    /idempotencyKey\s+String\?\s+@unique/.test(modelBlock('SubscriptionPayment')) &&
+    modelBlock('PlanFeature').includes('@@unique([planId, key])') &&
+    modelBlock('EntitlementOverride').includes('@@unique([shopId, key])'));
+  check('schema: enums carry the 9 agreed lifecycle states in order',
+    (() => {
+      const m = schemaSrc.match(/enum SubscriptionStatus \{([\s\S]*?)\n\}/);
+      const labels = (m?.[1] ?? '').split('\n').map((l) => l.trim()).filter(Boolean);
+      return labels.join(',') === 'FREE,TRIALING,PENDING,ACTIVE,PAST_DUE,GRACE_PERIOD,CANCELLED,EXPIRED,SUSPENDED';
+    })() &&
+    schemaSrc.includes('enum PaymentStatus') &&
+    ['PENDING', 'VERIFIED', 'REJECTED'].every((s) => schemaSrc.includes(s)));
+  check('schema: column counts = 10/7/11/21/6/9 (match the artifact column signatures)',
+    scalarCount('Plan') === 10 && scalarCount('PlanFeature') === 7 && scalarCount('Subscription') === 11 &&
+    scalarCount('SubscriptionPayment') === 21 && scalarCount('SubscriptionEvent') === 6 &&
+    scalarCount('EntitlementOverride') === 9,
+    `got ${['Plan', 'PlanFeature', 'Subscription', 'SubscriptionPayment', 'SubscriptionEvent', 'EntitlementOverride'].map(scalarCount).join('/')}`);
+  check('schema: payment keeps its Subscription link + the billing period it covered',
+    /subscriptionId\s+String\?/.test(modelBlock('SubscriptionPayment')) &&
+    /subscription\s+Subscription\?\s+@relation/.test(modelBlock('SubscriptionPayment')) &&
+    /periodStart\s+DateTime\?/.test(modelBlock('SubscriptionPayment')) &&
+    /periodEnd\s+DateTime\?/.test(modelBlock('SubscriptionPayment')) &&
+    modelBlock('Subscription').includes('payments SubscriptionPayment[]'));
+
+  const artifact = read('docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql');
+  check('artifact: marked review-only / not executed / separate approval',
+    artifact.includes('NOT EXECUTED') && artifact.includes('SEPARATE') && artifact.includes('Review is NOT approval to execute'));
+  check('artifact: transaction boundaries explicit — BEGIN in Section A, COMMIT right after the seed',
+    artifact.includes('BEGIN;') && artifact.includes('COMMIT;') &&
+    artifact.indexOf('BEGIN;') < artifact.indexOf('COMMIT;') &&
+    artifact.indexOf('COMMIT;') < artifact.indexOf('SECTION D') &&
+    artifact.includes('transaction opened in Section A ends here'));
+  check('artifact: guards compare exact column names/types/nullability/precision/defaults',
+    artifact.includes('ph3a_cols') && artifact.includes('timestamp(3)') &&
+    artifact.includes("'updatedAt|timestamp(3)|NO|<none>'") &&
+    artifact.includes("'SubscriptionPayment columns'"));
+  check('artifact: guards verify primary keys and unique indexes',
+    artifact.includes('ph3a_pk') && artifact.includes('ph3a_uqs') &&
+    artifact.includes("'SubscriptionPayment_externalEventId_key|externalEventId'"));
+  check('artifact: guards validate FKs against referenced table + columns + actions (not just names)',
+    artifact.includes('ph3a_fks') && artifact.includes('confupdtype') && artifact.includes('confdeltype') &&
+    artifact.includes("'SubscriptionPayment_subscriptionId_fkey|Subscription|id|subscriptionId|n|c'"));
+  check('artifact: guards check exact enum labels AND ordering',
+    artifact.includes('ph3a_enum') && artifact.includes('enumsortorder') &&
+    artifact.includes("'FREE','TRIALING','PENDING','ACTIVE','PAST_DUE','GRACE_PERIOD','CANCELLED','EXPIRED','SUSPENDED'"));
+  check('artifact: existing enum accepted on the fresh path only after exact verification',
+    artifact.includes('proceeding to exact definition verification'));
+  check('artifact: FOREIGN and PARTIAL states are rejected outright',
+    artifact.includes('FOREIGN/PARTIAL') && artifact.includes('PARTIAL — tables=') &&
+    artifact.includes('RAISE EXCEPTION'));
+  check('artifact: CHECK constraints exist as a guard target too',
+    artifact.includes('ph3a_checks') && artifact.includes("'SubscriptionPayment_coversMonths_ck'"));
+
+  const seedValues = (key: string): string[] => {
+    const re = new RegExp(`'${key.replace(/\./g, '\\.')}\\s*'\\s*,\\s*(true|false)\\s*,\\s*(NULL::int|\\d+)`, 'g');
+    return Array.from(artifact.matchAll(re), (m) => `${m[1]}/${m[2]}`);
+  };
+  const featureRows = (code: string): number => {
+    const idx = artifact.indexOf(`WHERE p."code" = '${code}'`);
+    if (idx < 0) return -1;
+    const start = artifact.lastIndexOf('CROSS JOIN (VALUES', idx);
+    const block = artifact.slice(start, idx);
+    return (block.match(/^\s*\('[a-z_.]+',\s+(true|false),\s+(NULL::int|\d+)\),?(?:\s*--.*)?$/gm) ?? []).length;
+  };
+  check('artifact: seed has approved prices 0 / 1499 / 3499 (unchanged) and 57 feature rows (19 per plan)',
+    /'plan_free'[\s\S]{0,300},\s+0,\s+'NPR',\s*true,\s*0,\s*CURRENT_TIMESTAMP\)/.test(artifact) &&
+    /,\s+1499,\s+'NPR',\s*true,\s*1,\s*CURRENT_TIMESTAMP\)/.test(artifact) &&
+    /,\s+3499,\s+'NPR',\s*true,\s*2,\s*CURRENT_TIMESTAMP\)/.test(artifact) &&
+    featureRows('free') === 19 && featureRows('growth') === 19 && featureRows('professional') === 19,
+    `rows free=${featureRows('free')} growth=${featureRows('growth')} pro=${featureRows('professional')}`);
+  check('artifact: seed carries the approved matrix (30/250/1000, 1/3/10, 0/2/10, 500/5120/20480 MB, 0/5/20, 4/10/unlimited, Basic/250/1000, 0/50/500)',
+    JSON.stringify(seedValues('products.published_limit')) === JSON.stringify(['true/30', 'true/250', 'true/1000']) &&
+    JSON.stringify(seedValues('branches.limit')) === JSON.stringify(['true/1', 'true/3', 'true/10']) &&
+    JSON.stringify(seedValues('staff.seat_limit')) === JSON.stringify(['false/0', 'true/2', 'true/10']) &&
+    JSON.stringify(seedValues('media.storage_limit')) === JSON.stringify(['true/500', 'true/5120', 'true/20480']) &&
+    JSON.stringify(seedValues('landingpages.limit')) === JSON.stringify(['false/0', 'true/5', 'true/20']) &&
+    JSON.stringify(seedValues('homepagesections.limit')) === JSON.stringify(['true/4', 'true/10', 'true/NULL::int']) &&
+    JSON.stringify(seedValues('seo.pages_limit')) === JSON.stringify(['false/0', 'true/250', 'true/1000']) &&
+    JSON.stringify(seedValues('seo.redirect_limit')) === JSON.stringify(['false/0', 'true/50', 'true/500']),
+    `published=${seedValues('products.published_limit')} media=${seedValues('media.storage_limit')} homepage=${seedValues('homepagesections.limit')}`);
+  check('artifact: storage limit stored in MB (20 GB in bytes overflows INTEGER) + converted at the enforcement point',
+    artifact.includes('20480') && artifact.includes('overflows the INTEGER') &&
+    artifact.includes('converts to bytes at the enforcement'));
+  check('artifact: seed INSERTs supply updatedAt (NOT NULL, no default in DDL)',
+    /INSERT INTO "Plan" \([^)]*"updatedAt"/.test(artifact) &&
+    artifact.includes('"limitValue", "updatedAt"') &&
+    artifact.includes('CURRENT_TIMESTAMP)'));
+  check('artifact: DB CHECKs reject negative prices/amounts/limits and bad billing durations',
+    artifact.includes('Plan_priceMonthly_ck') && artifact.includes('"priceMonthly" >= 0') &&
+    artifact.includes('"amount" >= 0') &&
+    artifact.includes('"coversMonths" >= 1 AND "coversMonths" <= 12') &&
+    artifact.includes('"limitValue" IS NULL OR "limitValue" >= 0') &&
+    artifact.includes('"periodStart" <= "periodEnd"'));
+  check('artifact: idempotent DDL (IF NOT EXISTS / ON CONFLICT / duplicate_object / existence-guarded ADDs)',
+    artifact.includes('CREATE TABLE IF NOT EXISTS') && artifact.includes('ON CONFLICT') &&
+    artifact.includes('WHEN duplicate_object') && artifact.includes('ph3a_has_con'));
+  const preRollback = artifact.split('SECTION E')[0].replace(/^--.*$/gm, '');
+  const newTableRe = /ALTER TABLE "(Plan|PlanFeature|Subscription|SubscriptionPayment|SubscriptionEvent|EntitlementOverride)"/;
+  const badWriteLine = preRollback.split('\n').find((l) =>
+    /^\s*(DELETE|UPDATE)\b/.test(l) ||
+    (/^\s*ALTER TABLE "/.test(l) && !newTableRe.test(l)));
+  check('artifact: no writes to pre-existing tables (only CREATE/INSERT into new ones)',
+    !badWriteLine, badWriteLine ?? '');
+  check('artifact: rollback section warns data loss + demands export',
+    artifact.includes('THERE IS NO UNDO') && artifact.includes('pg_dump') &&
+    artifact.includes('DROPS EVERY OBJECT'));
+
+  const seoArtifact = read('docs/migrations/PHASE_3_SEO_MIGRATION_REVIEW.sql');
+  check('artifact: Phase 3 SEO migration untouched (still Version 3, still review-only)',
+    seoArtifact.includes('Version: 3') && seoArtifact.includes('NOT EXECUTED'));
+
+  // ------------------------------------------------------------ source scans: routes + gates
+  const vendorRoute = read('src/app/api/vendor/subscription/route.ts');
+  check('api: vendor subscription route guards auth + shop membership',
+    vendorRoute.includes('await guard()') && vendorRoute.includes('canManageShop'));
+  const plansRoute = read('src/app/api/admin/plans/route.ts');
+  check('api: admin plans route requires ADMIN (GET and PUT)',
+    (plansRoute.match(/guard\('ADMIN'\)/g) ?? []).length === 2);
+  const subsRoute = read('src/app/api/admin/subscriptions/route.ts') + read('src/app/api/admin/subscriptions/[shopId]/route.ts');
+  check('api: admin subscription routes require ADMIN',
+    (subsRoute.match(/guard\('ADMIN'\)/g) ?? []).length >= 2);
+  const webhookRoute = read('src/app/api/webhooks/payments/route.ts');
+  check('api: webhook verifies the HMAC signature and 503s when unconfigured',
+    webhookRoute.includes('verifyWebhookSignature') && webhookRoute.includes(', 503)') &&
+    webhookRoute.includes(', 401)'));
+  check('api: webhook idempotent on externalEventId + P2002 race',
+    webhookRoute.includes('externalEventId: d.event_id') && webhookRoute.includes("e.code === 'P2002'") &&
+    webhookRoute.includes('duplicate: true'));
+  check('api: webhook never activates from amount/price mismatch',
+    webhookRoute.includes('autoActivates(d, plan.priceMonthly)') && webhookRoute.includes("status: 'PENDING'"));
+
+  const productsPost = read('src/app/api/admin/products/route.ts');
+  check('gate: product create checks products.manage + published capacity in-transaction',
+    productsPost.includes("entitlementGate(s, shopId, 'products.manage')") &&
+    productsPost.includes('assertPublishedCapacity(tx, shopId, entitlementApplies(s.role))') &&
+    productsPost.includes('EntitlementLimitError'));
+  const productPatch = read('src/app/api/admin/products/[id]/route.ts');
+  check('gate: product update/delete check products.manage; publish transition enforces the limit',
+    (productPatch.match(/entitlementGate\(/g) ?? []).length === 2 &&
+    productPatch.includes('d.published === true && !cur.published') &&
+    productPatch.includes('assertPublishedCapacity(tx, cur.shopId, entitlementApplies(s.role))'));
+  const mediaRoute = read('src/app/api/media/route.ts');
+  check('gate: media upload enforces media.storage_limit (disabled → 403, cap tightened)',
+    mediaRoute.includes('mediaStorageLimit(shopId)') && mediaRoute.includes('!storage.enabled') &&
+    mediaRoute.includes('Math.min(MEDIA_CAPS.maxShopBytes, storage.limit)'));
+  const metaRoute = read('src/app/api/admin/seo/meta/route.ts');
+  check('gate: vendor SEO needs seo.basic; robots/canonical need seo.advanced',
+    metaRoute.includes("entitlementGate(s, scopeShopId, 'seo.basic')") &&
+    metaRoute.includes("entitlementGate(s, scopeShopId, 'seo.advanced')") &&
+    metaRoute.includes('touchesAdvanced'));
+  check('gate: super admin bypasses the SEO entitlement gates (role check in the gate)',
+    metaRoute.includes("s.role === 'VENDOR' && scopeShopId"));
+
+  const svc = read('src/lib/subscription.ts');
+  check('service: capacity gate honours Super Admin independence (applies flag)',
+    svc.includes('if (!flags.tables || !applies) return;'));
+  check('gate: media storage limit only ever scoped to vendor uploads (admin = platform media)',
+    (mediaRoute.match(/if \(s\.role === 'VENDOR'\)/g) ?? []).length >= 1 &&
+    mediaRoute.includes('} else if (wantShop)') &&
+    mediaRoute.indexOf('mediaStorageLimit(shopId)') > mediaRoute.indexOf('if (shopId)'));
+  check('service: capability probe memoized per process (information_schema, all 6 tables)',
+    svc.includes('flagsMemo') && svc.includes('information_schema') && svc.includes('=== 6'));
+  check('service: lifecycle writes guarded by status match (single transition wins)',
+    svc.includes('where: { id: row.id, status: row.status }') && svc.includes("actor: 'system'"));
+  check('service: trial eligibility row-locks the OWNER (one-time rule)',
+    svc.includes('SELECT id FROM "User" WHERE id = ${shop.ownerId} FOR UPDATE') &&
+    svc.includes('usedElsewhere'));
+  check('service: published-capacity gate locks the Shop row inside the caller transaction',
+    svc.includes('SELECT id FROM "Shop" WHERE id = ${shopId} FOR UPDATE') &&
+    svc.includes('Prisma.TransactionClient'));
+  check('service: payment activation only via verified rows (admin verify + signed gateway share one path)',
+    svc.includes('applyPaymentActivation') && svc.includes("status: 'VERIFIED'"));
+  check('service: SUSPENDED blocks vendor writes; only an admin action leaves it',
+    svc.includes('isSuspended(eff.status)') && svc.includes("status: 'SUSPENDED'") &&
+    svc.includes("row.plan.priceMonthly === 0 ? 'FREE' : 'ACTIVE'"));
+  check('service: media storage limit converted MB → bytes at the single enforcement point',
+    svc.includes('v.limit * MB'));
+  check('service: verified payment records its subscription + the billing period it covered',
+    svc.includes('subscriptionId: subscriptionId ?? null') && svc.includes('periodStart,') &&
+    svc.includes('periodEnd,'));
+  check('service: submitting a payment moves a non-live shop to PENDING (in-period renewals never flicker)',
+    svc.includes("status: { in: ['FREE', 'PAST_DUE', 'GRACE_PERIOD', 'EXPIRED', 'CANCELLED'] }"));
+  check('service: a rejected payment never leaves the shop stuck in PENDING',
+    svc.includes("sub.status === 'PENDING'") && svc.includes("sub.plan.priceMonthly === 0 ? 'FREE' : 'ACTIVE'"));
+  check('service: failed renewal (admin reject + gateway failed) opens GRACE_PERIOD in one shared helper',
+    svc.includes('openGraceForFailedRenewal') && svc.includes("status: 'GRACE_PERIOD'") &&
+    svc.includes('openFailedRenewalGrace') &&
+    webhookRoute.includes('openGraceForFailedRenewal(tx, d.shop_id') &&
+    webhookRoute.includes("status: 'REJECTED'"));
+  check('service: grace helper no-ops on Free plans, running periods and IMMUTABLE states',
+    svc.includes('sub.plan.priceMonthly === 0) return false') &&
+    svc.includes('sub.periodEnd.getTime() > failedAt.getTime()) return false') &&
+    svc.includes('isFallbackStatus(sub.status) || isSuspended(sub.status)) return false'));
+
+  // ------------------------------------------------------------ policy scans
+  const allSubSources = [
+    'src/lib/subscription.ts', 'src/lib/payment-webhook.ts', 'src/lib/entitlements.ts',
+    'src/app/api/webhooks/payments/route.ts', 'src/app/api/vendor/subscription/route.ts',
+    'src/app/api/admin/plans/route.ts', 'src/app/api/admin/subscriptions/route.ts',
+    'src/app/api/admin/subscriptions/[shopId]/route.ts',
+  ].map(read).join('\n');
+  check('policy: no payment provider hardcoded in subscription logic',
+    !/(esewa|khalti|imepay|paypal|stripe|braintree|checkout\.com|paytm)/i.test(allSubSources),
+    'gateway names must only ever appear as data (`provider` column), never in code');
+  check('policy: no secret VALUES anywhere (env name referenced by identifier only)',
+    !/PAYMENT_WEBHOOK_SECRET\s*=\s*['"][^'"]/.test(allSubSources) &&
+    !/process\.env\.PAYMENT_WEBHOOK_SECRET\s*===/.test(allSubSources));
+  check('policy: no annual/yearly billing option (no `year` anywhere in subscription schemas)',
+    !/year/i.test(read('src/lib/admin-schemas.ts').split('// ---------- Subscriptions')[1] ?? '') &&
+    vendorSubscriptionSchema.options.length === 4);
+  check('policy: expiry/downgrade never deletes vendor data (no product/media deletes in subscription code)',
+    !/mediaAsset\.(delete|deleteMany)|product\.(delete|deleteMany)/.test(allSubSources));
+  check('policy: no activation from unverified browser callbacks (webhook needs signature; vendor route has no activation action)',
+    webhookRoute.includes('verifyWebhookSignature') &&
+    !vendorRoute.includes('activate') &&
+    !/action: z\.literal\('(activate|verify)'/.test(read('src/lib/admin-schemas.ts')));
+  check('policy: webhook is not cookie-authenticated (no guard import)', !/guard\(/.test(webhookRoute));
+
+  // ------------------------------------------------------------ dashboards wiring
+  const vendorDash = read('src/components/vendor-dashboard.tsx');
+  check('ui: vendor dashboard exposes Subscription & Billing with the billing panel',
+    vendorDash.includes("id: 'subscription'") && vendorDash.includes('VendorBillingPanel'));
+  const adminDash = read('src/components/admin-dashboard.tsx');
+  check('ui: admin dashboard has Subscription Plans + Subscriptions modules enabled',
+    adminDash.includes("id: 'plans'") && adminDash.includes("id: 'subscriptions'") &&
+    adminDash.includes('PlansPanel') && adminDash.includes('SubscriptionsPanel') &&
+    !/id: 'plans'.*soon/.test(adminDash));
+  const queries = read('src/lib/admin-queries.ts');
+  check('data: admin-queries ships a server-scoped subscription block (vendor=selected shop, admin=all)',
+    queries.includes('loadSubscriptionBlock') && queries.includes('subscription: await loadSubscriptionBlock') &&
+    queries.includes('ASubscriptionBlock'));
+  const panels = read('src/components/subscription-panels.tsx');
+  check('ui: panels show readiness banner pre-migration + never decide access themselves',
+    panels.includes('NotReady') && panels.includes('PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql') &&
+    !panels.includes("localStorage") && panels.includes('useApi'));
+
+  // ------------------------------------------------------------ artifact hygiene (repo-wide)
+  const srcFiles: string[] = [];
+  (function walk(dir: string) {
+    for (const e of readdirSync(join(process.cwd(), dir))) {
+      const p = join(dir, e);
+      if (e === 'node_modules' || e === '.next') continue;
+      if (/\.(ts|tsx)$/.test(e)) srcFiles.push(p);
+      else if (statSync(join(process.cwd(), p)).isDirectory()) walk(p);
+    }
+  })('src');
+  const allSrc = srcFiles.map(read).join('\n');
+  check('hygiene: no prisma migrate / db push invoked from application code',
+    !/(prisma (migrate|db push)|migrate deploy)/.test(allSrc));
+  check('hygiene: no console logging of webhook secrets or signatures',
+    !/console\.(log|info|warn|error)\([^)]*(PAYMENT_WEBHOOK|signature)/i.test(allSrc));
+
+  console.log(JSON.stringify(results));
+  if (results.some((r) => !r.ok)) process.exitCode = 1;
+}
+
+main();
