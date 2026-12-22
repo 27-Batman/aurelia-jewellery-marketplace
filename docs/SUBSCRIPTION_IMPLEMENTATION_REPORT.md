@@ -1,0 +1,248 @@
+# Aurelia — Subscription & Entitlement System: Implementation Report
+
+**Date:** 2026-12-20 (v2 revisions: 2026-12-22)
+**Scope:** full subscription & entitlement system per the approved spec —
+plans, entitlement keys, trial, payments, lifecycle, dashboards, tests, docs.
+**Companion document:** `docs/SUBSCRIPTION_LIFECYCLE.md` (operational reference).
+**Change log:** §8 (all seven review corrections).
+
+---
+
+## 1. Verdict
+
+The system is **built, type-clean, unit-verified and regression-verified**
+pre-migration. The database schema ships as Prisma models + a **review-only**
+migration artifact (**v2**) that has **not been executed** — migration
+execution requires your separate explicit approval, and the 30 behavioural
+scenarios (concurrency/trial-expiry/duplicate-callback/downgrade/suspend) are
+**pending** that approval by design ("build first, approve later"). The
+database itself is untouched: read-only `information_schema` probe confirms
+0 subscription tables and 0 subscription enums.
+
+---
+
+## 2. What was delivered (10 items)
+
+1. **Schema** — `prisma/schema.prisma`: `Plan`, `PlanFeature`, `Subscription`,
+   `SubscriptionPayment`, `SubscriptionEvent`, `EntitlementOverride` +
+   `SubscriptionStatus` (**9 labels**: FREE, TRIALING, PENDING, ACTIVE,
+   PAST_DUE, GRACE_PERIOD, CANCELLED, EXPIRED, SUSPENDED) / `PaymentStatus`
+   enums, with the unique keys that carry correctness (`Plan.code`,
+   `Subscription.shopId`, `SubscriptionPayment.externalEventId` +
+   `idempotencyKey`, `PlanFeature(planId,key)`, `EntitlementOverride(shopId,key)`),
+   and the payment↔subscription link (`subscriptionId` nullable FK
+   `ON DELETE SET NULL` + `periodStart`/`periodEnd` snapshot columns).
+   `db:validate` 🚀; client regenerated.
+2. **Pure entitlement core** — `src/lib/entitlements.ts`: 19 stable keys
+   (v2 approved matrix), labels, `APPROVED_PLAN_MATRIX` + `APPROVED_PRICES`
+   exported as test literals, Free defaults, `resolveEntitlements()` (plan →
+   overrides, missing key → Free, unknown key ignored), inclusive limit
+   arithmetic, role gate, and the **nine-state** lifecycle machine:
+   `nextSubscriptionState()` (clock: FREE/TRIALING/PENDING/ACTIVE → PAST_DUE →
+   EXPIRED, cancel → CANCELLED, SUSPENDED never moves) plus
+   `openFailedRenewalGrace()` (the only way into GRACE_PERIOD),
+   `isFallbackStatus()` / `isSuspended()` / `blocksVendorWrites()`.
+3. **Server service** — `src/lib/subscription.ts`: memoized capability probe
+   (`information_schema`, six tables), effective read with lazy, status-guarded
+   transitions + `system` audit events, one-time trial (row-locks the **owner**
+   so two shops of one owner cannot both trial), plan assignment (paid →
+   ACTIVE, free → explicit FREE), manual payment submission (idempotency-key
+   aware; non-live shop → PENDING), shared `applyPaymentActivation()` used by
+   admin verify **and** the webhook — which now stamps `subscriptionId` +
+   `periodStart`/`periodEnd` onto the payment, reject (PENDING → FREE/ACTIVE,
+   or `GRACE_PERIOD` when it was a failed renewal), shared
+   `openGraceForFailedRenewal()` helper used by admin reject **and** the
+   gateway `failed` callback, `setSuspended()`/`unsuspend`, cancel-at-period-end,
+   overrides, plan editing, `entitlementGate()` (SUSPENDED check first),
+   `vendorWriteAllowed()` (media uploads), `mediaStorageLimit()` (MB → bytes
+   conversion at the single enforcement point), and `assertPublishedCapacity()`
+   — an in-transaction Shop-row `FOR UPDATE` gate that makes concurrent
+   publishes exact.
+4. **Webhook contract** — `src/lib/payment-webhook.ts` (pure: zod payload,
+   `signPayload`/`verifyWebhookSignature` timing-safe HMAC-SHA256,
+   `autoActivates` amount rule) + `src/app/api/webhooks/payments/route.ts`
+   (server-to-server only: 503 when unconfigured, 401 on bad signature,
+   idempotent on `event_id` incl. the concurrent `P2002` race, amount rule
+   enforced — underpayments land PENDING for review, never activated).
+5. **APIs (5 new routes)** — `api/vendor/subscription` (GET + trial/cancel/
+   choose_free/submit_payment), `api/admin/plans` (GET/PUT),
+   `api/admin/subscriptions` (overview), `api/admin/subscriptions/[shopId]`
+   (assign_plan/suspend/unsuspend/verify_payment/reject_payment/set_override/
+   clear_override), `api/webhooks/payments`.
+6. **Enforcement wired into existing routes** — products POST/PATCH/DELETE
+   (`products.manage` + in-transaction `products.published_limit`), media POST
+   (`media.storage_limit`: disabled → 403, byte cap tightens the platform cap
+   inside the existing atomic reservation; `vendorWriteAllowed()` refuses new
+   uploads while SUSPENDED), vendor SEO PUT (`seo.basic`, robots/canonical
+   additionally `seo.advanced`). **Super Admin bypasses every entitlement/limit
+   gate** (independent of vendor state).
+7. **Dashboards** — `admin-queries.ts` gains a server-scoped
+   `subscription` block (vendor: selected shop + usage; admin: platform);
+   `subscription-panels.tsx` ships **Subscription & Billing** (vendor) and
+   **Subscription Plans** + **Subscriptions & Payments** (admin) with a
+   pre-migration readiness banner; modules enabled in both dashboards.
+8. **Migration artifact (v2)** — `docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql`:
+   §0 read-only pre-flight outside the transaction → `BEGIN;` in Section A →
+   **exact guards** (per-table column arrays incl. `timestamp(3)` precision,
+   defaults, PKs, unique indexes, FKs validated against referenced
+   table/columns/update+delete actions — not constraint names, CHECK names,
+   enum labels **and order**) with FRESH/APPLIED/FOREIGN/PARTIAL
+   classification (foreign/partial rejected outright; an existing enum is
+   accepted on the fresh path only after exact definition verification) →
+   idempotent DDL (2 enums, 6 tables, 14 indexes, 8 existence-guarded FKs,
+   **7 DB CHECK constraints**) → seed (3 plans @ 0/1499/3499 + **57 feature
+   rows** on the approved matrix) → explicit **`COMMIT;`** → Section D
+   post-flight (20 read-only checks incl. matrix assertions) → Section E
+   commented rollback. **Review-only — never executed;** the Phase 3 SEO
+   artifact (v3) is untouched.
+9. **Tests** — `scripts/checks-subscriptions.ts`: **121/121 green** (registry,
+   approved matrix + prices, resolution, limits, the nine-state machine
+   incl. every transition, HMAC, zod + source scans for transaction
+   boundaries, exact guards, FK validation, DB CHECKs, route guards, gates,
+   artifact hygiene, no provider hardcoding, no secrets, no data deletion, no
+   annual billing). `scripts/checks-subscriptions-live.ts`: **30 behavioural
+   scenarios, currently all PENDING** (gated on the migration; pre-migration
+   it reports PENDING and exits 0 — it never applies anything). Both wired
+   into `package.json`.
+10. **Docs** — `docs/SUBSCRIPTION_LIFECYCLE.md` (this report's companion) +
+    this report; npm scripts `checks:subscriptions` / `checks:subscriptions:live`.
+
+## 3. Files
+
+**New:** `src/lib/entitlements.ts`, `src/lib/subscription.ts`,
+`src/lib/payment-webhook.ts`, `src/components/subscription-panels.tsx`,
+5 API routes (§2.5), `scripts/checks-subscriptions.ts`,
+`scripts/checks-subscriptions-live.ts`,
+`docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql`,
+`docs/SUBSCRIPTION_LIFECYCLE.md`, this report.
+
+**Modified:** `prisma/schema.prisma` (additive), `src/lib/admin-schemas.ts`
+(3 subscription schemas), `src/lib/admin-queries.ts` (`ASubscriptionBlock`),
+`src/app/api/admin/products/route.ts` + `[id]/route.ts` (gates),
+`src/app/api/media/route.ts` (storage cap), `src/app/api/admin/seo/meta/route.ts`
+(vendor entitlement gates), `src/components/vendor-dashboard.tsx` +
+`admin-dashboard.tsx` (modules), `package.json` (2 scripts),
+`scripts/verify-database.ts` (baseline note, §6).
+
+**Untouched:** `docs/migrations/PHASE_3_SEO_MIGRATION_REVIEW.sql` (v3), all
+tenant-isolation code, shop-creation paths, existing business rules.
+
+## 4. Verification results (this build)
+
+| Gate | Result |
+|---|---|
+| `npx tsc --noEmit` | ✅ clean |
+| `npm run db:validate` | ✅ schema valid 🚀 |
+| `npm run checks:phase0` | ✅ 19/19 |
+| `npm run checks:phase2` | ✅ 99/99 |
+| `npm run checks:phase3` | ✅ 108/108 |
+| `npm run checks:subscriptions` | ✅ 121/121 |
+| `npm run checks:subscriptions:live` | ⏳ 30 PENDING (gated on migration approval) |
+| `npm run db:verify` | ✅ baseline (see §6 note) |
+| `npm run build` | ✅ compiled, all 5 new routes present |
+| E2E suite | ✅ **227/227 passed, 0 failed** (the 228th check is conditional on zero pending applications and correctly skipped today because your own "Gorkha Jewelers" application is pending — §6). Pages, auth matrices, shop isolation, orders, concurrency, SEO and cleanup all green against the new build. |
+
+**Spec compliance scan (all asserted by checks):** no annual billing; no
+hardcoded payment provider; no payment credential/secret values anywhere in
+source; no activation from browser callbacks; no vendor-data deletion in any
+subscription path; subscription restrictions ≠ tenant isolation (audit R1–R14
+remains its own workstream); Phase 3 SEO migration untouched; every gate has
+Super Admin bypass.
+
+## 5. Pending: approval-gated work
+
+1. **Review** `docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql`
+   (v2: §0 pre-flight → Section A `BEGIN;` + exact guards → B/C seed →
+   explicit `COMMIT;` → D post-flight → **restart the server**; never
+   `prisma migrate` / `db push`).
+2. **Run** `npm run checks:subscriptions:live` — the 30 behavioural scenarios:
+   API authorization (401/403 matrices incl. cross-shop), one-time trial,
+   trial expiry → PAST_DUE → EXPIRED, **3 simultaneous publishes at the limit
+   boundary → exactly 1 succeeds**, media 403/413 caps, manual payment verify
+   idempotency, **signed duplicate webhook → periodEnd extended exactly once**,
+   downgrade/cancel with full data preservation, suspend → writes blocked (403)
+   → unsuspend → restored, overrides, Super Admin independence, and a
+   start-vs-end database baseline restore.
+3. Re-run the E2E suite post-migration (subscription panels flip from the
+   readiness banner to live data).
+
+## 6. Notes & limitations
+
+- **Baseline drift (not corruption):** at 14:54 today a real vendor
+  registered through the app (`avinash092@gmail.com` → "Gorkha Jewelers",
+  application PENDING). Legitimate user data → `verify-database.ts`
+  expectations updated 7/6/6 → **8/7/7** with a comment; categories 12,
+  products 30, collections 4, orders 0 unchanged. Nothing was deleted.
+- **Storage unit:** `media.storage_limit` is stored in **MB** (500 / 5,120 /
+  20,480) — 20 GB in bytes overflows the INTEGER column. The only byte
+  conversion is inside `mediaStorageLimit()`; the UI displays `MB` directly.
+- **Keys without a feature surface yet** are configured and displayed but
+  not enforceable: landing pages, home-page sections, redirects, staff seats,
+  analytics, search console, custom domain, `storefront.advanced`.
+- **Deferred:** annual billing; outbound gateway initiation (the inbound
+  signed-callback contract is ready and provider-agnostic).
+- **Audit findings R1 (seo/meta GET cross-tenant read) and R2/R3 (draft
+  application ticket reissue)** predate this spec and remain open in
+  `docs/AURELIA_MULTI_TENANT_ARCHITECTURE_AUDIT.md` — out of scope here.
+- Shops with no `Subscription` row stay implicitly **FREE** — no
+  shop-creation code was modified.
+
+## 7. How to run
+
+```bash
+npm run checks:subscriptions        # 121 pure unit + source checks (green now)
+npm run checks:subscriptions:live   # behavioural suite — PENDING until the
+                                    # artifact is applied and approved
+npm run build && npm run start -p 3100
+```
+
+## 8. Change log — review corrections (v1 → v2, 2026-12-22)
+
+Every item from your review, and where it landed:
+
+1. **Approved plan matrix + new stable keys** — 19 keys (added
+   `branches.limit`, `landingpages.limit`, `homepagesections.limit`,
+   `seo.pages_limit`); `APPROVED_PLAN_MATRIX`/`APPROVED_PRICES` exported from
+   `src/lib/entitlements.ts` as test literals; registry, Free defaults, seed
+   (57 rows), UI and docs all carry the same numbers; **prices unchanged**
+   (0 / 1,499 / 3,499 NPR). Asserted by `matrix:` checks in the unit suite.
+2. **Nine-state lifecycle** — `SubscriptionStatus` enum in the exact order
+   FREE…SUSPENDED; FREE documented as the implicit (never-written) state;
+   7-day failed-renewal grace as an explicit GRACE_PERIOD entered only via
+   `openFailedRenewalGrace()`; PAST_DUE vs GRACE_PERIOD vs EXPIRED vs
+   CANCELLED vs SUSPENDED distinctions written into
+   `docs/SUBSCRIPTION_LIFECYCLE.md` §3 and enforced by the state-machine
+   checks (every transition asserted).
+3. **Transaction boundaries** — the artifact now opens `BEGIN;` in Section A
+   and closes with an explicit **`COMMIT;`** right after the seed (v1 was
+   missing it); §0 pre-flight and Section D/E stay outside the transaction;
+   asserted by a dedicated `artifact: transaction boundaries` check.
+4. **Exact guards** — per-table column arrays (names, types, nullability,
+   `timestamp(3)` precision, defaults), PKs, unique indexes, CHECK names,
+   enum labels **and ordering**; FRESH/APPLIED/FOREIGN/PARTIAL
+   classification; an existing enum on the fresh path is accepted only after
+   exact definition verification; foreign or partial schema is rejected with
+   `RAISE EXCEPTION`, never "adopted".
+5. **FK validation by shape, not name** — every FK guard compares referenced
+   table, referenced columns, `confupdtype` and `confdeltype` (e.g.
+   `SubscriptionPayment_subscriptionId_fkey|Subscription|id|subscriptionId|n|c`);
+   8 FKs total (the new payment→subscription link included).
+6. **Payment↔Subscription relationship** — assessed and implemented:
+   `SubscriptionPayment.subscriptionId` (nullable, `ON DELETE SET NULL`,
+   backfilled on activation) + `periodStart`/`periodEnd` snapshot columns so
+   each payment records the exact billing period it covered; `shopId` kept
+   for the lazy first-payment path, `planId` kept as an auditable plan
+   snapshot. Billing periods are never rewritten by later plan changes.
+7. **DB-level CHECK constraints** — 7 of them (artifact-only; Prisma cannot
+   express them), each existence-guarded in Section B: `Plan_priceMonthly_ck`
+   (`priceMonthly >= 0`), `PlanFeature_limitValue_ck` and
+   `EntitlementOverride_limitValue_ck` (`limitValue IS NULL OR >= 0`),
+   `SubscriptionPayment_amount_ck` (`amount >= 0`),
+   `SubscriptionPayment_coversMonths_ck` (`1..12`),
+   `SubscriptionPayment_period_ck` (`periodStart <= periodEnd`),
+   `Subscription_graceEnd_ck` (`graceEnd` requires a `periodEnd`) — all
+   asserted by the unit suite.
+8. **Everything updated together** — schema + artifact + registry + state
+   machine + unit checks (93 → **121**, asserting the exact matrix and all
+   nine-state transitions) + live scenarios (29 → **30**, incl. suspend/
+   unsuspend write blocking) + both docs + this change log.
