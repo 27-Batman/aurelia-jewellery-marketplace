@@ -1,0 +1,52 @@
+{
+  "name": "aurelia-marketplace",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3100",
+    "postinstall": "node scripts/prisma-cli.mjs generate",
+    "build": "next build",
+    "start": "next start",
+    "lint": "tsc --noEmit",
+    "db:generate": "node scripts/prisma-cli.mjs generate",
+    "db:validate": "node scripts/prisma-cli.mjs validate",
+    "db:migrate:dev": "node scripts/prisma-cli.mjs migrate dev",
+    "db:migrate:deploy": "node scripts/prisma-cli.mjs migrate deploy",
+    "db:migrate:status": "node scripts/prisma-cli.mjs migrate status",
+    "db:seed": "tsx prisma/seed.ts",
+    "db:verify": "tsx scripts/verify-database.ts",
+    "checks:phase0": "tsx scripts/checks-phase0.ts",
+    "checks:phase2": "tsx scripts/checks-phase2.ts",
+    "checks:phase3": "tsx scripts/checks-phase3.ts",
+    "checks:subscriptions": "tsx scripts/checks-subscriptions.ts",
+    "checks:subscriptions:live": "tsx scripts/checks-subscriptions-live.ts",
+    "storage:setup": "tsx scripts/setup-storage.ts",
+    "media:reconcile": "tsx scripts/media-reconcile.ts",
+    "seed": "npm run db:seed"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.19.0",
+    "clsx": "^2.1.1",
+    "framer-motion": "^11.18.0",
+    "lucide-react": "^0.468.0",
+    "next": "^15.5.0",
+    "pdfjs-dist": "^6.5.438",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "server-only": "^0.0.1",
+    "sharp": "^0.35.6",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "autoprefixer": "^10.4.20",
+    "dotenv": "^16.6.1",
+    "postcss": "^8.4.49",
+    "prisma": "^6.19.0",
+    "tailwindcss": "^3.4.17",
+    "tsx": "^4.23.15",
+    "typescript": "^5.6.0"
+  }
+}
