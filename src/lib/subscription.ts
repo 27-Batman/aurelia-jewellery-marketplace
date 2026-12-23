@@ -305,13 +305,14 @@ export async function vendorWriteAllowed(shopId: string): Promise<{ ok: true } |
 
 /**
  * Effective media byte cap for a shop: the plan's `media.storage_limit` (0 when
- * disabled). The entitlement is stored in MEBIBYTES (20 GB would overflow the
- * INTEGER column in bytes), so it is converted to bytes HERE — the only place
- * that interprets the unit — before being handed to `reserveUpload`, whose
- * Shop-row lock makes the byte check atomic. Only the cap VALUE can be stale
- * against a concurrent plan change (documented trade-off).
- * Pre-migration → { enabled: true, limit: null } (pass-through; the existing
- * hard caps in MEDIA_CAPS still apply).
+ * disabled). The entitlement is stored in MB — the single unit used by the UI,
+ * the registry, the seed and here (1 MB = 1,048,576 bytes; 20 GB in bytes
+ * would overflow the INTEGER column), so it is converted to bytes HERE — the
+ * only place that interprets the unit — before being handed to
+ * `reserveUpload`, whose Shop-row lock makes the byte check atomic. Only the
+ * cap VALUE can be stale against a concurrent plan change (documented
+ * trade-off). Pre-migration → { enabled: true, limit: null } (pass-through;
+ * the existing hard caps in MEDIA_CAPS still apply).
  */
 export async function mediaStorageLimit(shopId: string): Promise<{ enabled: boolean; limit: number | null }> {
   const flags = await subscriptionFlags();

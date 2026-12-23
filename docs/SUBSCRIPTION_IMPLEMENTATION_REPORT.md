@@ -4,7 +4,8 @@
 **Scope:** full subscription & entitlement system per the approved spec —
 plans, entitlement keys, trial, payments, lifecycle, dashboards, tests, docs.
 **Companion document:** `docs/SUBSCRIPTION_LIFECYCLE.md` (operational reference).
-**Change log:** §8 (all seven review corrections).
+**Change log:** §8 (all seven v2 review corrections + the four round-3
+findings and two latent guard bugs fixed in v3).
 
 ---
 
@@ -95,12 +96,12 @@ database itself is untouched: read-only `information_schema` probe confirms
    post-flight (20 read-only checks incl. matrix assertions) → Section E
    commented rollback. **Review-only — never executed;** the Phase 3 SEO
    artifact (v3) is untouched.
-9. **Tests** — `scripts/checks-subscriptions.ts`: **121/121 green** (registry,
+9. **Tests** — `scripts/checks-subscriptions.ts`: **124/124 green** (registry,
    approved matrix + prices, resolution, limits, the nine-state machine
    incl. every transition, HMAC, zod + source scans for transaction
    boundaries, exact guards, FK validation, DB CHECKs, route guards, gates,
    artifact hygiene, no provider hardcoding, no secrets, no data deletion, no
-   annual billing). `scripts/checks-subscriptions-live.ts`: **30 behavioural
+   annual billing, round-3 guard/unit findings). `scripts/checks-subscriptions-live.ts`: **30 behavioural
    scenarios, currently all PENDING** (gated on the migration; pre-migration
    it reports PENDING and exits 0 — it never applies anything). Both wired
    into `package.json`.
@@ -136,7 +137,7 @@ tenant-isolation code, shop-creation paths, existing business rules.
 | `npm run checks:phase0` | ✅ 19/19 |
 | `npm run checks:phase2` | ✅ 99/99 |
 | `npm run checks:phase3` | ✅ 108/108 |
-| `npm run checks:subscriptions` | ✅ 121/121 |
+| `npm run checks:subscriptions` | ✅ 124/124 |
 | `npm run checks:subscriptions:live` | ⏳ 30 PENDING (gated on migration approval) |
 | `npm run db:verify` | ✅ baseline (see §6 note) |
 | `npm run build` | ✅ compiled, all 5 new routes present |
@@ -190,13 +191,13 @@ Super Admin bypass.
 ## 7. How to run
 
 ```bash
-npm run checks:subscriptions        # 121 pure unit + source checks (green now)
+npm run checks:subscriptions        # 124 pure unit + source checks (green now)
 npm run checks:subscriptions:live   # behavioural suite — PENDING until the
                                     # artifact is applied and approved
 npm run build && npm run start -p 3100
 ```
 
-## 8. Change log — review corrections (v1 → v2, 2026-12-22)
+## 8. Change log — review corrections (v1 → v2, 2026-12-22; v2 → v3, 2026-12-23)
 
 Every item from your review, and where it landed:
 
@@ -218,15 +219,16 @@ Every item from your review, and where it landed:
    missing it); §0 pre-flight and Section D/E stay outside the transaction;
    asserted by a dedicated `artifact: transaction boundaries` check.
 4. **Exact guards** — per-table column arrays (names, types, nullability,
-   `timestamp(3)` precision, defaults), PKs, unique indexes, CHECK names,
-   enum labels **and ordering**; FRESH/APPLIED/FOREIGN/PARTIAL
-   classification; an existing enum on the fresh path is accepted only after
-   exact definition verification; foreign or partial schema is rejected with
-   `RAISE EXCEPTION`, never "adopted".
+   `timestamp(3)` precision, defaults), PKs, unique indexes, CHECK names **and
+   full definitions** (v3), enum labels **and ordering**;
+   FRESH/APPLIED/FOREIGN/PARTIAL classification; an existing enum on the
+   fresh path is accepted only after exact definition verification; foreign
+   or partial schema is rejected with `RAISE EXCEPTION`, never "adopted".
 5. **FK validation by shape, not name** — every FK guard compares referenced
    table, referenced columns, `confupdtype` and `confdeltype` (e.g.
-   `SubscriptionPayment_subscriptionId_fkey|Subscription|id|subscriptionId|n|c`);
-   8 FKs total (the new payment→subscription link included).
+   `SubscriptionPayment_subscriptionId_fkey|Subscription|id|subscriptionId|c|n`
+   — update-action first, then delete-action, per the helper's documented
+   order); 8 FKs total (the new payment→subscription link included).
 6. **Payment↔Subscription relationship** — assessed and implemented:
    `SubscriptionPayment.subscriptionId` (nullable, `ON DELETE SET NULL`,
    backfilled on activation) + `periodStart`/`periodEnd` snapshot columns so
@@ -241,8 +243,65 @@ Every item from your review, and where it landed:
    `SubscriptionPayment_coversMonths_ck` (`1..12`),
    `SubscriptionPayment_period_ck` (`periodStart <= periodEnd`),
    `Subscription_graceEnd_ck` (`graceEnd` requires a `periodEnd`) — all
-   asserted by the unit suite.
+   asserted by the unit suite. v3 upgraded the guard from names to full
+   `pg_get_constraintdef` + `convalidated` comparison.
 8. **Everything updated together** — schema + artifact + registry + state
-   machine + unit checks (93 → **121**, asserting the exact matrix and all
-   nine-state transitions) + live scenarios (29 → **30**, incl. suspend/
-   unsuspend write blocking) + both docs + this change log.
+   machine + unit checks (93 → **121** in v2 → **124** in v3, asserting the
+   exact matrix and all nine-state transitions) + live scenarios (29 →
+   **30**, incl. suspend/unsuspend write blocking) + both docs + this change
+   log.
+
+### v2 → v3 (2026-12-23) — round-3 findings
+
+Artifact + tests + docs only; **no DB change, no migration executed** (the
+execution decision is still yours). All four findings plus two latent bugs
+found while validating:
+
+1. **A2 partial-enum detection (Critical)** — the classifier now has a
+   dedicated branch: **0 tables ∧ exactly 1 of 2 enums → RAISE "This is NOT
+   a fresh database"** before any DDL, alongside the existing (0,2) enum-only
+   and generic PARTIAL/FOREIGN rejections. Only (0/0 → FRESH) and (6/2 →
+   APPLIED) proceed. Verified against a live PostgreSQL 17.5 instance: all
+   four states classified correctly, (0,1) and (0,2) exit 3.
+2. **CHECK definition validation (High)** — `ph3a_checks(tbl)` now returns
+   `name | pg_get_constraintdef | convalidated` for all 7 constraints;
+   `ph3a_assert_checks()` / `ph3a_checks_ok()` compare full definitions in
+   A3.5 (APPLIED guard), **B5.1** (post-ADD) and **D5** (post-flight). A
+   same-named CHECK with the wrong definition or added `NOT VALID` is
+   rejected, never skipped.
+3. **All 8 secondary indexes verified (Medium)** — new `ph3a_idxs()` /
+   `ph3a_assert_idxs()` / `ph3a_idxs_ok()` compare name, table, ordered
+   columns, uniqueness, validity and `pg_get_indexdef` for every secondary
+   index; enforced in **A3.7** (APPLIED guard), **B3.1** (post-create) and
+   **D21** (post-flight). A same-named wrong-shape index is rejected instead
+   of accepted via `IF NOT EXISTS`.
+4. **Storage unit terminology** — `media.storage_limit` is **MB
+   everywhere** (UI label, registry, artifact, enforcement) with one
+   documented conversion (1 MB = 1,048,576 bytes, GB = 1024 MB); stray
+   "MEBIBYTES" wording removed from `entitlements.ts`, `subscription.ts` and
+   the artifact. **Values unchanged** (500 / 5,120 / 20,480).
+5. **Two latent v2 guard bugs found by actually executing the guards** (in
+   an ephemeral throwaway PostgreSQL 17.5 cluster — the project database was
+   never touched):
+   - `ph3a_fks` concatenated pg_catalog `"char"` action codes without a
+     cast → ambiguous operator on PG17, so A1's `CREATE FUNCTION` failed;
+     `confupdtype`/`confdeltype` are now cast to `::text`.
+   - A3.4's expected action letters were transposed (`del|upd`) for the
+     three asymmetric FKs, so the guard would have rejected its own correct
+     DDL; they are now `upd|del` per the helper's documented order
+     (`Subscription_planId c|r`, `SubscriptionPayment_planId c|r`,
+     `SubscriptionPayment_subscriptionId c|n`), matching both the DDL and
+     `prisma/schema.prisma`.
+   - Also fixed: two `planId` index expectation strings were missing their
+     identifier quotes in `pg_get_indexdef` output.
+   - New guards sort their expected arrays with `COLLATE "C"` so order never
+     depends on server collation; D5/D21 degrade to `SKIP` if run in a
+     session that didn't create the helpers (Section A).
+6. **Validation evidence** — helpers extracted verbatim from the artifact and
+   run against the scratch cluster: positive path green (`checks_ok` +
+   `idxs_ok` both true on the applied schema); negative tests all reject
+   (wrong-definition CHECK, `NOT VALID` CHECK, wrong-column index, missing
+   index, `indisvalid=false` index); A2 verified across all four states;
+   B4 + A3.4 FK guards pass end-to-end. Suite totals after the change:
+   **124/124** unit, phase0/2/3, `db:validate`, `db:verify`, `build` all
+   green; live suite **30/30 PENDING** (exit 0, migration not applied).

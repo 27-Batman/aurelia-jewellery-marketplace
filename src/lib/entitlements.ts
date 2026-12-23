@@ -157,7 +157,8 @@ export const SUBSCRIPTION_STATUSES: readonly SubscriptionStatusName[] = [
 
 const mk = (enabled: boolean, limit: number | null): EntitlementValue => ({ enabled, limit });
 
-/** The unit `media.storage_limit` is stored and resolved in (MB, see note). */
+/** The unit `media.storage_limit` is stored and resolved in: MB — 1 MB =
+ *  1,048,576 bytes, the same binary MB every upload cap uses (see note). */
 export const MB = 1_048_576;
 
 /**
@@ -166,10 +167,13 @@ export const MB = 1_048_576;
  * no PlanFeature row, or the shop is FREE/EXPIRED/CANCELLED with no `free` plan
  * row to read. Never exceeds what the seeded Free plan grants.
  *
- * UNIT NOTE: `media.storage_limit` is a MEBIBYTE count (500 / 5120 / 20480),
- * not bytes — 20 GB expressed in bytes (21,474,836,480) overflows the INTEGER
- * `limitValue` column. `mediaStorageLimit()` in ./subscription.ts converts to
- * bytes at the enforcement point; every other *_limit key is a plain count.
+ * UNIT NOTE: `media.storage_limit` is an MB count (500 / 5120 / 20480) — the
+ * SINGLE storage unit used by the UI label, this registry, the migration seed
+ * and the enforcement conversion (1 MB = 1,048,576 bytes; GB = 1024 MB, so the
+ * values are exactly the approved 500 MB / 5 GB / 20 GB matrix) — not bytes:
+ * 20 GB expressed in bytes (21,474,836,480) overflows the INTEGER `limitValue`
+ * column. `mediaStorageLimit()` in ./subscription.ts converts to bytes at the
+ * enforcement point; every other *_limit key is a plain count.
  */
 export const FREE_ENTITLEMENTS: EntitlementMap = {
   'storefront.basic': mk(true, null),

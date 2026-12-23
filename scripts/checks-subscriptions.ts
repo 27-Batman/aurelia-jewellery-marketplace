@@ -402,17 +402,36 @@ function main() {
     artifact.includes("'SubscriptionPayment_externalEventId_key|externalEventId'"));
   check('artifact: guards validate FKs against referenced table + columns + actions (not just names)',
     artifact.includes('ph3a_fks') && artifact.includes('confupdtype') && artifact.includes('confdeltype') &&
-    artifact.includes("'SubscriptionPayment_subscriptionId_fkey|Subscription|id|subscriptionId|n|c'"));
+    artifact.includes("'SubscriptionPayment_subscriptionId_fkey|Subscription|id|subscriptionId|c|n'") &&
+    artifact.includes("'Subscription_planId_fkey|Plan|id|planId|c|r'") &&
+    artifact.includes('confupdtype::text')); // action letters are cast ("char" || text is ambiguous on PG17)
   check('artifact: guards check exact enum labels AND ordering',
     artifact.includes('ph3a_enum') && artifact.includes('enumsortorder') &&
     artifact.includes("'FREE','TRIALING','PENDING','ACTIVE','PAST_DUE','GRACE_PERIOD','CANCELLED','EXPIRED','SUSPENDED'"));
-  check('artifact: existing enum accepted on the fresh path only after exact verification',
-    artifact.includes('proceeding to exact definition verification'));
+  check('artifact: A2 accepts ONLY (0 tables, 0 enums) = FRESH and (6 tables, 2 enums) = APPLIED',
+    artifact.includes('v_tables = 0 AND v_enums = 0') &&
+    artifact.includes('v_tables = 6 AND v_enums = 2') &&
+    artifact.includes('FOREIGN/PARTIAL') && artifact.includes('PARTIAL — tables='));
+  check('artifact: zero tables + exactly one enum is explicitly rejected as NOT fresh before DDL (round-3 finding 1)',
+    /v_tables = 0 AND v_enums = 1 THEN\s*\n\s*RAISE EXCEPTION/.test(artifact) &&
+    artifact.includes('exactly one of the two subscription enum types does') &&
+    artifact.includes('This is NOT a fresh database'));
   check('artifact: FOREIGN and PARTIAL states are rejected outright',
     artifact.includes('FOREIGN/PARTIAL') && artifact.includes('PARTIAL — tables=') &&
     artifact.includes('RAISE EXCEPTION'));
-  check('artifact: CHECK constraints exist as a guard target too',
-    artifact.includes('ph3a_checks') && artifact.includes("'SubscriptionPayment_coversMonths_ck'"));
+  check('artifact: CHECK guards compare FULL pg_get_constraintdef + convalidated, all 7 definitions (round-3 finding 2)',
+    artifact.includes('pg_get_constraintdef') && artifact.includes('convalidated::text') &&
+    artifact.includes('ph3a_assert_checks') && artifact.includes('ph3a_checks_ok') &&
+    artifact.includes('Plan_priceMonthly_ck|CHECK (("priceMonthly" >= 0))|true') &&
+    artifact.includes('SubscriptionPayment_coversMonths_ck|CHECK ((("coversMonths" >= 1) AND ("coversMonths" <= 12)))|true') &&
+    artifact.includes('B5.1') && artifact.includes('A3.5'));
+  check('artifact: all 8 secondary indexes verified (name/table/cols/unique/valid/pg_get_indexdef) in A3.7 + B3.1 + D21 (round-3 finding 3)',
+    artifact.includes('ph3a_idxs') && artifact.includes('ph3a_assert_idxs') &&
+    artifact.includes('ph3a_idxs_ok') && artifact.includes('pg_get_indexdef') &&
+    artifact.includes('indisvalid') && artifact.includes('A3.7') &&
+    artifact.includes('B3.1') && artifact.includes('D21') &&
+    artifact.includes('SubscriptionEvent_shopId_createdAt_idx|SubscriptionEvent|shopId,createdAt|false|true|CREATE INDEX "SubscriptionEvent_shopId_createdAt_idx" ON public."SubscriptionEvent" USING btree ("shopId", "createdAt")') &&
+    artifact.includes('CREATE INDEX IF NOT EXISTS "SubscriptionEvent_type_idx"'));
 
   const seedValues = (key: string): string[] => {
     const re = new RegExp(`'${key.replace(/\./g, '\\.')}\\s*'\\s*,\\s*(true|false)\\s*,\\s*(NULL::int|\\d+)`, 'g');
@@ -444,6 +463,23 @@ function main() {
   check('artifact: storage limit stored in MB (20 GB in bytes overflows INTEGER) + converted at the enforcement point',
     artifact.includes('20480') && artifact.includes('overflows the INTEGER') &&
     artifact.includes('converts to bytes at the enforcement'));
+  const unitFiles = {
+    body: artifact.slice(artifact.indexOf('SECTION B'), artifact.indexOf('SECTION E')),
+    header: artifact.slice(0, artifact.indexOf('SECTION B')),
+    registry: read('src/lib/entitlements.ts'),
+    enforcement: read('src/lib/subscription.ts'),
+    ui: read('src/components/subscription-panels.tsx'),
+  };
+  const noMiB = (src: string): boolean => !/MEBIBYTE|mebibyte|\bMiB\b/.test(src);
+  check('storage unit: MB everywhere (UI, registry, migration, enforcement) — no MEBIBYTE/MiB wording, one documented conversion (round-3 finding 4)',
+    noMiB(unitFiles.body) && noMiB(unitFiles.registry) &&
+    noMiB(unitFiles.enforcement) && noMiB(unitFiles.ui) &&
+    unitFiles.body.includes('1 MB = 1,048,576 bytes') &&
+    unitFiles.body.includes('the SINGLE storage') &&
+    unitFiles.registry.includes('1 MB = 1,048,576 bytes') &&
+    unitFiles.enforcement.includes('stored in MB') &&
+    unitFiles.ui.includes('stored in MB') &&
+    unitFiles.registry.includes('export const MB = 1_048_576'));
   check('artifact: seed INSERTs supply updatedAt (NOT NULL, no default in DDL)',
     /INSERT INTO "Plan" \([^)]*"updatedAt"/.test(artifact) &&
     artifact.includes('"limitValue", "updatedAt"') &&

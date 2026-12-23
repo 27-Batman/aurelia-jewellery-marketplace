@@ -67,7 +67,10 @@ custom domain) are configured, seeded and displayed — enforcement lands with
 each feature.
 
 **Unit note:** `media.storage_limit` is stored in **MB** (500 / 5,120 /
-20,480) because 20 GB in bytes (21,474,836,480) overflows the INTEGER
+20,480) — the SINGLE storage unit used by the UI label, the entitlement
+registry, the migration seed and the enforcement conversion (1 MB =
+1,048,576 bytes, the same binary MB every upload cap uses; GB = 1024 MB) —
+because 20 GB in bytes (21,474,836,480) overflows the INTEGER
 `limitValue` column. `mediaStorageLimit()` converts to bytes at the single
 enforcement point; every other `*_limit` key is a plain count.
 
@@ -255,7 +258,7 @@ admin: platform) — the UI never decides access.
 
 ## 10. Testing strategy
 
-- **Now (green):** `npm run checks:subscriptions` — 121 pure unit checks
+- **Now (green):** `npm run checks:subscriptions` — 124 pure unit checks
   (registry, the approved plan matrix + prices, resolution, limits, the
   nine-state lifecycle machine, HMAC verification, zod schemas) + source
   scans (schema ↔ artifact column counts, transaction boundaries, exact
