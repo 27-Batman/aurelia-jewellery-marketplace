@@ -134,7 +134,7 @@ export type EffectiveSubscription = {
 };
 
 type SubRow = Prisma.SubscriptionGetPayload<{
-  include: { plan: { include: { features: true } }; shop: { select: { ownerId: true } } };
+  include: { plan: { include: { features: true } } };
 }>;
 
 const unavailable = (shopId: string): EffectiveSubscription => ({
@@ -172,7 +172,7 @@ export async function getEffectiveSubscription(
   const [row, overrides] = await Promise.all([
     db.subscription.findUnique({
       where: { shopId },
-      include: { plan: { include: { features: true } }, shop: { select: { ownerId: true } } },
+      include: { plan: { include: { features: true } } },
     }) as Promise<SubRow | null>,
     // Overrides hang off the Shop (they exist even without a Subscription row).
     db.entitlementOverride.findMany({ where: { shopId } }),
@@ -187,9 +187,18 @@ export async function getEffectiveSubscription(
     if (next.status !== row.status || graceChanged) {
       // Guarded transition: only one concurrent reader applies it (and logs) it.
       await db.$transaction(async (tx) => {
+        // Returning to FREE (e.g. a lapsed trial) also returns the row to the
+        // Free PLAN — same shape assignPlan's Free path writes: free planId,
+        // periodEnd NULL (permanent), no grace, no pending renewal.
+        const toFree = next.status === 'FREE' && row.status !== 'FREE' && row.plan.priceMonthly > 0;
+        const freePlan = toFree ? await tx.plan.findUnique({ where: { code: FREE_PLAN_CODE }, select: { id: true } }) : null;
         const u = await tx.subscription.updateMany({
           where: { id: row.id, status: row.status },
-          data: { status: next.status, graceEnd: next.graceEnd },
+          data: {
+            status: next.status,
+            graceEnd: next.graceEnd,
+            ...(freePlan ? { planId: freePlan.id, periodEnd: null, cancelAtPeriodEnd: false } : {}),
+          },
         });
         if (u.count === 1 && next.status !== row.status) {
           await tx.subscriptionEvent.create({
@@ -222,16 +231,11 @@ export async function getEffectiveSubscription(
         row.status === 'SUSPENDED' ||
         (row.status === 'ACTIVE' && row.plan.priceMonthly > 0)
       : false;
-    if (!blockedByState) {
-      const ownerId = row?.shop.ownerId ?? (await db.shop.findUnique({ where: { id: shopId }, select: { ownerId: true } }))?.ownerId;
-      if (ownerId) {
-        const used = await db.subscription.findFirst({
-          where: { trialUsed: true, shop: { ownerId } },
-          select: { id: true },
-        });
-        trialEligible = !used;
-      }
-    }
+    // One-time rule is PER SHOP: `trialUsed` on this shop's row is the single
+    // source of truth (covered by blockedByState above). There is deliberately
+    // no owner-wide "did this owner trial anywhere else" query — an owner with
+    // two shops may trial each shop once.
+    trialEligible = !blockedByState;
   }
 
   return {
@@ -306,7 +310,8 @@ export async function vendorWriteAllowed(shopId: string): Promise<{ ok: true } |
 /**
  * Effective media byte cap for a shop: the plan's `media.storage_limit` (0 when
  * disabled). The entitlement is stored in MB — the single unit used by the UI,
- * the registry, the seed and here (1 MB = 1,048,576 bytes; 20 GB in bytes
+ * the registry, the seed and here — under **Aurelia's binary MB convention**
+ * (1 MB = 1,048,576 bytes, GB = 1024 MB; 20 GB in bytes
  * would overflow the INTEGER column), so it is converted to bytes HERE — the
  * only place that interprets the unit — before being handed to
  * `reserveUpload`, whose Shop-row lock makes the byte check atomic. Only the
@@ -451,23 +456,24 @@ const logEvent = (
 
 const actorFor = (s: Staff) => `${s.role === 'ADMIN' ? 'admin' : 'vendor'}:${s.id}`;
 
-/** One-time 14-day Professional trial; eligibility is per OWNER (row-locked). */
+/**
+ * One-time 14-day Professional trial. The one-time rule is PER SHOP (a shop
+ * gets at most one trial, ever) — NOT per owner: an owner with two shops may
+ * trial each shop once. The Shop row is locked to serialise concurrent trial
+ * attempts on the same shop; there is no owner-wide lookup anywhere in this
+ * path.
+ */
 export async function startTrial(shopId: string, actor: string): Promise<void> {
   await flagsOrThrow();
   await db.$transaction(async (tx) => {
-    const shop = await tx.shop.findUnique({ where: { id: shopId }, select: { id: true, ownerId: true } });
+    const shop = await tx.shop.findUnique({ where: { id: shopId }, select: { id: true } });
     if (!shop) throw new SubscriptionError('Shop not found.', 404);
-    // Serialise concurrent trial attempts for the same owner (one-time rule).
-    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${shop.ownerId} FOR UPDATE`;
-    const usedElsewhere = await tx.subscription.findFirst({
-      where: { trialUsed: true, shop: { ownerId: shop.ownerId } },
-      select: { id: true },
-    });
-    if (usedElsewhere) throw new SubscriptionError('This account has already used its one-time 14-day trial.', 409);
+    // Serialise concurrent trial attempts for THIS shop (one-time-per-shop rule).
+    await tx.$queryRaw`SELECT id FROM "Shop" WHERE id = ${shopId} FOR UPDATE`;
 
     const row = await tx.subscription.findUnique({ where: { shopId }, include: { plan: true } });
     if (row) {
-      if (row.trialUsed) throw new SubscriptionError('This account has already used its one-time 14-day trial.', 409);
+      if (row.trialUsed) throw new SubscriptionError('This shop has already used its one-time 14-day trial.', 409);
       if (row.status === 'TRIALING') throw new SubscriptionError('A trial is already running for this shop.', 409);
       if (row.status === 'PAST_DUE' || row.status === 'GRACE_PERIOD') {
         throw new SubscriptionError('Clear the pending balance before starting a trial.', 409);
@@ -726,7 +732,9 @@ export async function rejectPayment(paymentId: string, adminId: string, reason?:
  *
  * No-op (false) when: no Subscription row, a Free plan (nothing to renew),
  * the period is still running (a failed first attempt, not a failed renewal),
- * or the shop is in an IMMUTABLE state (FREE/CANCELLED/EXPIRED/SUSPENDED —
+ * a TRIALING row (a trial is NEVER extended by the paid-renewal grace — it
+ * ends by the clock and returns to Free), or the shop is in an IMMUTABLE
+ * state (FREE/CANCELLED/EXPIRED/SUSPENDED —
  * those only leave by explicit action, never by a payment event).
  */
 export async function openGraceForFailedRenewal(
@@ -739,6 +747,7 @@ export async function openGraceForFailedRenewal(
     include: { plan: { select: { priceMonthly: true } } },
   });
   if (!sub || sub.plan.priceMonthly === 0) return false;
+  if (sub.status === 'TRIALING') return false; // trials never open renewal grace
   if (!sub.periodEnd || sub.periodEnd.getTime() > failedAt.getTime()) return false;
   if (isFallbackStatus(sub.status) || isSuspended(sub.status)) return false;
 
@@ -747,7 +756,7 @@ export async function openGraceForFailedRenewal(
     failedAt,
   );
   const u = await tx.subscription.updateMany({
-    where: { id: sub.id, status: { notIn: ['FREE', 'CANCELLED', 'EXPIRED', 'SUSPENDED'] } },
+    where: { id: sub.id, status: { notIn: ['TRIALING', 'FREE', 'CANCELLED', 'EXPIRED', 'SUSPENDED'] } },
     data: { status: 'GRACE_PERIOD', graceEnd: next.graceEnd },
   });
   if (u.count !== 1) return false; // a concurrent transition won

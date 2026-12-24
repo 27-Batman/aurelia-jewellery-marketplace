@@ -1,11 +1,12 @@
 # Aurelia — Subscription & Entitlement System: Implementation Report
 
-**Date:** 2026-12-20 (v2 revisions: 2026-12-22)
+**Date:** 2026-12-20 (v2 revisions: 2026-12-22; v3 + round-4 corrections: 2026-12-23)
 **Scope:** full subscription & entitlement system per the approved spec —
 plans, entitlement keys, trial, payments, lifecycle, dashboards, tests, docs.
 **Companion document:** `docs/SUBSCRIPTION_LIFECYCLE.md` (operational reference).
-**Change log:** §8 (all seven v2 review corrections + the four round-3
-findings and two latent guard bugs fixed in v3).
+**Change log:** §8 (all seven v2 review corrections, the four round-3
+findings and two latent guard bugs fixed in v3, and the five round-4
+corrections folded into v3).
 
 ---
 
@@ -13,7 +14,7 @@ findings and two latent guard bugs fixed in v3).
 
 The system is **built, type-clean, unit-verified and regression-verified**
 pre-migration. The database schema ships as Prisma models + a **review-only**
-migration artifact (**v2**) that has **not been executed** — migration
+migration artifact (**v3**) that has **not been executed** — migration
 execution requires your separate explicit approval, and the 30 behavioural
 scenarios (concurrency/trial-expiry/duplicate-callback/downgrade/suspend) are
 **pending** that approval by design ("build first, approve later"). The
@@ -35,25 +36,28 @@ database itself is untouched: read-only `information_schema` probe confirms
    `ON DELETE SET NULL` + `periodStart`/`periodEnd` snapshot columns).
    `db:validate` 🚀; client regenerated.
 2. **Pure entitlement core** — `src/lib/entitlements.ts`: 19 stable keys
-   (v2 approved matrix), labels, `APPROVED_PLAN_MATRIX` + `APPROVED_PRICES`
+   (v3 approved matrix), labels, `APPROVED_PLAN_MATRIX` + `APPROVED_PRICES`
    exported as test literals, Free defaults, `resolveEntitlements()` (plan →
    overrides, missing key → Free, unknown key ignored), inclusive limit
    arithmetic, role gate, and the **nine-state** lifecycle machine:
-   `nextSubscriptionState()` (clock: FREE/TRIALING/PENDING/ACTIVE → PAST_DUE →
-   EXPIRED, cancel → CANCELLED, SUSPENDED never moves) plus
-   `openFailedRenewalGrace()` (the only way into GRACE_PERIOD),
+   `nextSubscriptionState()` (clock: lapsed **TRIALING → FREE immediately**;
+   paid ACTIVE/PENDING → PAST_DUE → EXPIRED, cancel → CANCELLED, SUSPENDED
+   never moves) plus
+   `openFailedRenewalGrace()` (the only way into GRACE_PERIOD — never from
+   TRIALING),
    `isFallbackStatus()` / `isSuspended()` / `blocksVendorWrites()`.
 3. **Server service** — `src/lib/subscription.ts`: memoized capability probe
    (`information_schema`, six tables), effective read with lazy, status-guarded
-   transitions + `system` audit events, one-time trial (row-locks the **owner**
-   so two shops of one owner cannot both trial), plan assignment (paid →
+   transitions + `system` audit events, one-time trial **per shop**
+   (row-locks the **Shop** row; an owner with two shops may trial each once —
+   no owner-wide query anywhere), plan assignment (paid →
    ACTIVE, free → explicit FREE), manual payment submission (idempotency-key
    aware; non-live shop → PENDING), shared `applyPaymentActivation()` used by
    admin verify **and** the webhook — which now stamps `subscriptionId` +
    `periodStart`/`periodEnd` onto the payment, reject (PENDING → FREE/ACTIVE,
-   or `GRACE_PERIOD` when it was a failed renewal), shared
+   or `GRACE_PERIOD` when it was a failed renewal — never for TRIALING), shared
    `openGraceForFailedRenewal()` helper used by admin reject **and** the
-   gateway `failed` callback, `setSuspended()`/`unsuspend`, cancel-at-period-end,
+   gateway `failed` callback (TRIALING-guarded), `setSuspended()`/`unsuspend`, cancel-at-period-end,
    overrides, plan editing, `entitlementGate()` (SUSPENDED check first),
    `vendorWriteAllowed()` (media uploads), `mediaStorageLimit()` (MB → bytes
    conversion at the single enforcement point), and `assertPublishedCapacity()`
@@ -82,7 +86,7 @@ database itself is untouched: read-only `information_schema` probe confirms
    `subscription-panels.tsx` ships **Subscription & Billing** (vendor) and
    **Subscription Plans** + **Subscriptions & Payments** (admin) with a
    pre-migration readiness banner; modules enabled in both dashboards.
-8. **Migration artifact (v2)** — `docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql`:
+8. **Migration artifact (v3)** — `docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql`:
    §0 read-only pre-flight outside the transaction → `BEGIN;` in Section A →
    **exact guards** (per-table column arrays incl. `timestamp(3)` precision,
    defaults, PKs, unique indexes, FKs validated against referenced
@@ -93,15 +97,18 @@ database itself is untouched: read-only `information_schema` probe confirms
    idempotent DDL (2 enums, 6 tables, 14 indexes, 8 existence-guarded FKs,
    **7 DB CHECK constraints**) → seed (3 plans @ 0/1499/3499 + **57 feature
    rows** on the approved matrix) → explicit **`COMMIT;`** → Section D
-   post-flight (20 read-only checks incl. matrix assertions) → Section E
+   post-flight (**two-tier**: always-on exact schema/integrity rows +
+   first-install seed rows that report `ok (re-run: …)` on an
+   already-applied database) → Section E
    commented rollback. **Review-only — never executed;** the Phase 3 SEO
-   artifact (v3) is untouched.
-9. **Tests** — `scripts/checks-subscriptions.ts`: **124/124 green** (registry,
+   artifact (v3) is untouched and independent.
+9. **Tests** — `scripts/checks-subscriptions.ts`: **134/134 green** (registry,
    approved matrix + prices, resolution, limits, the nine-state machine
    incl. every transition, HMAC, zod + source scans for transaction
    boundaries, exact guards, FK validation, DB CHECKs, route guards, gates,
    artifact hygiene, no provider hardcoding, no secrets, no data deletion, no
-   annual billing, round-3 guard/unit findings). `scripts/checks-subscriptions-live.ts`: **30 behavioural
+   annual billing, round-3 guard/unit findings, round-4 trial/post-flight/D20
+   findings). `scripts/checks-subscriptions-live.ts`: **30 behavioural
    scenarios, currently all PENDING** (gated on the migration; pre-migration
    it reports PENDING and exits 0 — it never applies anything). Both wired
    into `package.json`.
@@ -137,7 +144,7 @@ tenant-isolation code, shop-creation paths, existing business rules.
 | `npm run checks:phase0` | ✅ 19/19 |
 | `npm run checks:phase2` | ✅ 99/99 |
 | `npm run checks:phase3` | ✅ 108/108 |
-| `npm run checks:subscriptions` | ✅ 124/124 |
+| `npm run checks:subscriptions` | ✅ 134/134 |
 | `npm run checks:subscriptions:live` | ⏳ 30 PENDING (gated on migration approval) |
 | `npm run db:verify` | ✅ baseline (see §6 note) |
 | `npm run build` | ✅ compiled, all 5 new routes present |
@@ -153,12 +160,14 @@ Super Admin bypass.
 ## 5. Pending: approval-gated work
 
 1. **Review** `docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql`
-   (v2: §0 pre-flight → Section A `BEGIN;` + exact guards → B/C seed →
-   explicit `COMMIT;` → D post-flight → **restart the server**; never
+   (v3: §0 pre-flight → Section A `BEGIN;` + exact guards → B/C seed →
+   explicit `COMMIT;` → D post-flight (two-tier) → **restart the server**; never
    `prisma migrate` / `db push`).
 2. **Run** `npm run checks:subscriptions:live` — the 30 behavioural scenarios:
-   API authorization (401/403 matrices incl. cross-shop), one-time trial,
-   trial expiry → PAST_DUE → EXPIRED, **3 simultaneous publishes at the limit
+   API authorization (401/403 matrices incl. cross-shop), one-time trial per
+   shop,
+   trial expiry → **FREE immediately** (no grace; entitlements + Free plan
+   restored), **3 simultaneous publishes at the limit
    boundary → exactly 1 succeeds**, media 403/413 caps, manual payment verify
    idempotency, **signed duplicate webhook → periodEnd extended exactly once**,
    downgrade/cancel with full data preservation, suspend → writes blocked (403)
@@ -175,8 +184,10 @@ Super Admin bypass.
   expectations updated 7/6/6 → **8/7/7** with a comment; categories 12,
   products 30, collections 4, orders 0 unchanged. Nothing was deleted.
 - **Storage unit:** `media.storage_limit` is stored in **MB** (500 / 5,120 /
-  20,480) — 20 GB in bytes overflows the INTEGER column. The only byte
+  20,480) under **Aurelia's binary MB convention** — 1 MB = 1,048,576 bytes,
+  GB = 1024 MB (20 GB in bytes overflows the INTEGER column). The only byte
   conversion is inside `mediaStorageLimit()`; the UI displays `MB` directly.
+  Quota values are unchanged.
 - **Keys without a feature surface yet** are configured and displayed but
   not enforceable: landing pages, home-page sections, redirects, staff seats,
   analytics, search console, custom domain, `storefront.advanced`.
@@ -191,13 +202,13 @@ Super Admin bypass.
 ## 7. How to run
 
 ```bash
-npm run checks:subscriptions        # 124 pure unit + source checks (green now)
+npm run checks:subscriptions        # 134 pure unit + source checks (green now)
 npm run checks:subscriptions:live   # behavioural suite — PENDING until the
                                     # artifact is applied and approved
 npm run build && npm run start -p 3100
 ```
 
-## 8. Change log — review corrections (v1 → v2, 2026-12-22; v2 → v3, 2026-12-23)
+## 8. Change log — review corrections (v1 → v2, 2026-12-22; v2 → v3, 2026-12-23; round-4 corrections folded into v3, 2026-12-23)
 
 Every item from your review, and where it landed:
 
@@ -246,7 +257,8 @@ Every item from your review, and where it landed:
    asserted by the unit suite. v3 upgraded the guard from names to full
    `pg_get_constraintdef` + `convalidated` comparison.
 8. **Everything updated together** — schema + artifact + registry + state
-   machine + unit checks (93 → **121** in v2 → **124** in v3, asserting the
+   machine + unit checks (93 → **121** in v2 → **124** in v3 → **134** after
+   the round-4 corrections, asserting the
    exact matrix and all nine-state transitions) + live scenarios (29 →
    **30**, incl. suspend/unsuspend write blocking) + both docs + this change
    log.
@@ -305,3 +317,69 @@ found while validating:
    B4 + A3.4 FK guards pass end-to-end. Suite totals after the change:
    **124/124** unit, phase0/2/3, `db:validate`, `db:verify`, `build` all
    green; live suite **30/30 PENDING** (exit 0, migration not applied).
+
+### v3 corrections (round 4, 2026-12-23) — folded into the v3 artifact (no version bump)
+
+Five required corrections; artifact + code + tests + docs together. **No DB
+change, no migration executed, approved prices/quotas untouched:**
+
+1. **D20 independence from Phase 3 SEO** — D20 used to assert that the
+   *Phase 3 SEO* artifact's `SeoMeta` table existed: a dependency on a
+   separate, unexecuted migration that silently returned no row on every
+   database today (including all review databases). D20 now verifies Phase
+   3A's **own six unique indexes** (name + ordered columns, `COLLATE "C"`
+   ordering) and no SQL in the artifact references any Phase 3 SEO object.
+   Both migrations stay independent; neither probes the other; the Phase 3
+   SEO file remains untouched/unexecuted.
+2. **Approved trial rules restored** — one trial **per SHOP** (the `startTrial`
+   row-lock moved from the owner's `User` row to the `Shop` row; the
+   owner-wide `usedElsewhere` query and `ownerId` lookups are gone from
+   `subscription.ts`; the 409 message is now shop-worded), Professional
+   entitlements for **exactly 14 days**, and a lapsed trial **returns to FREE
+   immediately** (`nextSubscriptionState`: TRIALING → FREE, graceEnd NULL —
+   no PAST_DUE, no EXPIRED) with the row moved back to the Free plan. The
+   paid-renewal grace mechanism **never extends a trial**:
+   `openFailedRenewalGrace()` no-ops on TRIALING and
+   `openGraceForFailedRenewal()` refuses it (plus `TRIALING` added to the
+   guarded `updateMany` `notIn` list). Lifecycle doc §3/§10, the panel copy
+   and the live scenarios updated to match.
+3. **Post-flight: first-install vs re-run** — Section D is now **two-tier**.
+   Always-on rows (D1–D8, D18–D21: exact schema, FKs, CHECK definitions,
+   seed *shape*, integrity, unique + secondary indexes) print explicit
+   `ok`/`FAIL` on every run. First-install rows (D9–D15 approved prices /
+   enabled counts / matrix values, D16–D17 "the seed created no rows")
+   assert the approved seed exactly when this run classified the database
+   **FRESH**; on a re-run (**APPLIED**) they print
+   `ok (re-run: seed values not re-verified — plan prices/entitlements may
+   have been edited by Super Admin)` instead of failing, and D16/D17 report
+   that live rows may exist. The run state comes from `pg_temp.ph3a_state`,
+   which is now session-persistent (the `ON COMMIT DROP` that Section C's
+   `COMMIT` would have eaten is gone); Section D run in a separate session
+   reports `SKIP` for the gated rows (same convention as D5/D21). Exact
+   schema verification is preserved verbatim.
+4. **Report v2 → v3 sync** — every stale "(v2)" artifact reference in this
+   report now says v3 (the artifact itself stays **Version 3**; this
+   subsection is its round-4 changelog).
+5. **Storage-unit terminology** — **"Aurelia's binary MB convention"** is
+   now named explicitly in the artifact (C2 unit note + changelog),
+   `entitlements.ts` (`MB` + UNIT NOTE) and `subscription.ts`
+   (`mediaStorageLimit()` doc): MB always means the binary megabyte
+   (1 MB = 1,048,576 bytes), GB = 1024 MB. **Quota values unchanged**
+   (500 / 5,120 / 20,480); no MiB/GiB relabelling.
+
+**Tests:** unit suite **134/134** (new checks: trial→FREE state path,
+TRIALING grace no-op, per-shop trial lock with no owner-wide query, D20
+independence, two-tier post-flight rows + `ok (re-run: …)` counts, exact
+schema rows without escape, no WHERE-style silent rows, `ph3a_state`
+persistence + Section D prologue, binary-MB wording); live suite **30/30
+PENDING** with scenarios 7/8 rewritten to trial → FREE. Validation of the
+two-tier post-flight ran against an ephemeral scratch PostgreSQL 17.5 cluster
+(the project database was never touched): FRESH run → all 21 rows `ok`
+(exact assertions); APPLIED re-run after simulated Super Admin edits (growth
+price 1,499 → 1,599, published cap 250 → 300, one live `Subscription` row) →
+exit 0, D9–D17 `ok (re-run: …)`, D1–D8/D18–D21 still enforced; dropping
+`Plan_code_key` → the APPLIED guard rejects the run; Section D alone in a
+separate session → the 11 gated rows `SKIP`, always-on rows still checked.
+Executing Section D end-to-end also caught and fixed unquoted camelCase
+column references (`priceMonthly`, `sortOrder`, `planId`, `shopId`) in the
+D-rows that PostgreSQL rejects at plan time.

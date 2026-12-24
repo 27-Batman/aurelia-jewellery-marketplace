@@ -6,8 +6,9 @@
  *     reported as PENDING and the script exits 0 — the PHASE_3A artifact is a
  *     review-only file that requires separate explicit approval before use.
  *   - Post-migration: runs the REAL behavioural suite against a running server
- *     (BASE, default http://localhost:3100): API authorization, one-time trial,
- *     trial expiry through grace to EXPIRED, write-time publish limits under
+ *     (BASE, default http://localhost:3100): API authorization, one-time trial
+ *     (per shop), trial expiry straight back to Free (no grace), write-time
+ *     publish limits under
  *     CONCURRENCY, media entitlement caps, manual payment verification,
  *     signed duplicate webhook callbacks, downgrade with data preservation,
  *     entitlement overrides and Super Admin independence.
@@ -47,9 +48,9 @@ const SCENARIOS = [
   'auth: vendor cannot act on a foreign shop (POST 403, GET 400)',
   'trial: start 14-day Professional trial → TRIALING + entitlements of Professional',
   'trial: second trial attempt on the same shop → 409 (one-time rule)',
-  'trial expiry: lapsed period → PAST_DUE with grace, entitlements retained',
-  'trial expiry: grace over → EXPIRED, entitlements fall back to Free',
-  'data preservation: products/slugs survive EXPIRED (nothing deleted or unpublished)',
+  'trial expiry: lapsed period → FREE immediately (no PAST_DUE, no grace) + Free entitlements',
+  'trial expiry: returns to the Free plan (planCode free, graceEnd null, stays FREE)',
+  'data preservation: products/slugs survive trial expiry to FREE (nothing deleted or unpublished)',
   'limit: vendor publishes up to the Free cap (30), 31st create → 403',
   'concurrency: 3 simultaneous publishes at the boundary → exactly 1 succeeds (Shop FOR UPDATE)',
   'limit: over-limit vendor create → 403 after override cleared',
@@ -249,25 +250,29 @@ async function suite(db: PrismaClient) {
     const snapshotCount = await countProducts();
 
     // ---------------- trial expiry (DB clock manipulation, test shop only) ----------------
+    // Round 4: a lapsed trial returns to FREE immediately — no PAST_DUE, no
+    // grace window, and the row goes back to the Free plan (Professional
+    // entitlements last exactly 14 days).
     await db.subscription.update({ where: { shopId }, data: { periodEnd: new Date(Date.now() - 86_400_000), graceEnd: null } });
-    const readPastDue = await vendor.call('GET', `/api/vendor/subscription?shop=${shopId}`);
-    const effPD = readPastDue.j?.effective as Record<string, unknown> | undefined;
+    const readTrialEnd = await vendor.call('GET', `/api/vendor/subscription?shop=${shopId}`);
+    const effPD = readTrialEnd.j?.effective as Record<string, unknown> | undefined;
     const entPD = (effPD?.entitlements ?? {}) as Record<string, { enabled: boolean; limit: number | null }>;
     check(SCENARIOS[7],
-      effPD?.status === 'PAST_DUE' && typeof effPD?.graceEnd === 'string' &&
-      entPD['domains.custom']?.enabled === true && entPD['products.published_limit']?.limit === null,
+      effPD?.status === 'FREE' && effPD?.graceEnd == null &&
+      entPD['domains.custom']?.enabled === false && entPD['products.published_limit']?.limit === 30 &&
+      entPD['seo.advanced']?.enabled === false && entPD['media.storage_limit']?.limit === 500,
       `eff=${snippet(JSON.stringify(effPD ?? null))}`);
 
-    await db.subscription.update({ where: { shopId }, data: { graceEnd: new Date(Date.now() - 86_400_000) } });
-    const readExpired = await vendor.call('GET', `/api/vendor/subscription?shop=${shopId}`);
-    const effEX = readExpired.j?.effective as Record<string, unknown> | undefined;
-    const entEX = (effEX?.entitlements ?? {}) as Record<string, { enabled: boolean; limit: number | null }>;
+    const effEX = effPD;
+    const endRow = await db.subscription.findFirst({
+      where: { shopId },
+      select: { status: true, graceEnd: true, plan: { select: { code: true } } },
+    });
     check(SCENARIOS[8],
-      effEX?.status === 'EXPIRED' &&
-      entEX['products.published_limit']?.limit === 30 &&
-      entEX['media.storage_limit']?.limit === 500 && // Free row, stored in MB
-      entEX['seo.advanced']?.enabled === false && entEX['domains.custom']?.enabled === false,
-      `eff=${snippet(JSON.stringify(effEX ?? null))}`);
+      effEX?.planCode === 'free' && effEX?.planName === 'Free' && effEX?.priceMonthly === 0 &&
+      effEX?.trialUsed === true && effEX?.trialEligible === false &&
+      endRow?.status === 'FREE' && endRow.graceEnd === null && endRow.plan.code === 'free',
+      `eff=${snippet(JSON.stringify(effEX ?? null))} db=${snippet(JSON.stringify(endRow ?? null))}`);
 
     const seedStillThere = await db.product.findFirst({ where: { shopId, slug: seedSlug }, select: { id: true, published: true } });
     check(SCENARIOS[9],

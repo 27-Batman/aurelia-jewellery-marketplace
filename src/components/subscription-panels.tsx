@@ -104,7 +104,7 @@ export function VendorBillingPanel({ sub, shopId }: { sub: ASubscriptionBlock; s
         <p className="mt-2 text-2xl">{eff.planName} <span className="text-[13px] text-muted">· {eff.priceMonthly === 0 ? 'free forever' : `${npr(eff.priceMonthly)}/month`}</span></p>
         <div className="mt-3 grid gap-3 text-[13px] sm:grid-cols-3">
           <p><span className="text-muted">Billing period ends:</span> {dayLabel(eff.periodEnd)}</p>
-          <p><span className="text-muted">Trial:</span> {eff.trialUsed ? 'used' : eff.trialEligible ? 'eligible (one-time, 14 days)' : 'not eligible'}</p>
+          <p><span className="text-muted">Trial:</span> {eff.trialUsed ? 'used' : eff.trialEligible ? 'eligible (one trial per shop, 14 days)' : 'not eligible'}</p>
           <p><span className="text-muted">Renewal:</span> {eff.cancelAtPeriodEnd ? 'cancelled — falls to Free at period end' : 'auto-renewing'}</p>
         </div>
         {eff.status === 'PAST_DUE' && (

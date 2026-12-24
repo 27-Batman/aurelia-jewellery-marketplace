@@ -20,7 +20,7 @@ artifact — where they ever disagree, the checks suite fails.
 | Free | `free` | **NPR 0** | Permanent (`periodEnd = NULL`) | Every shop starts here (implicit row). |
 | Growth | `growth` | **NPR 1,499 / month** | 30 days | 250 products, 3 branches, advanced SEO, redirects, 2 staff seats. |
 | Professional | `professional` | **NPR 3,499 / month** | 30 days | Everything: 1,000 products, 10 branches, analytics, search console, custom domain, 10 seats. |
-| Trial | uses `professional` | NPR 0 | **14 days, one-time** | No auto-charge, no card stored. Ends → grace → Free. |
+| Trial | uses `professional` | NPR 0 | **14 days, one per shop** | No auto-charge, no card stored. Ends → **Free automatically** (never through grace). |
 
 Rules:
 - **Annual billing is intentionally not modelled** (deferred). Every payment
@@ -68,11 +68,13 @@ each feature.
 
 **Unit note:** `media.storage_limit` is stored in **MB** (500 / 5,120 /
 20,480) — the SINGLE storage unit used by the UI label, the entitlement
-registry, the migration seed and the enforcement conversion (1 MB =
-1,048,576 bytes, the same binary MB every upload cap uses; GB = 1024 MB) —
+registry, the migration seed and the enforcement conversion — under
+**Aurelia's binary MB convention** (1 MB = 1,048,576 bytes, the same binary
+MB every upload cap uses; GB = 1024 MB) —
 because 20 GB in bytes (21,474,836,480) overflows the INTEGER
 `limitValue` column. `mediaStorageLimit()` converts to bytes at the single
-enforcement point; every other `*_limit` key is a plain count.
+enforcement point; every other `*_limit` key is a plain count. Quota values
+are unchanged.
 
 Super Admin can grant/deny any key per shop via **overrides**
 (`EntitlementOverride`, optional `expiresAt`). An override can both extend
@@ -88,12 +90,12 @@ Nine states, in the order stored in the `SubscriptionStatus` enum:
 ```mermaid
 stateDiagram-v2
     [*] --> FREE: shop exists, no Subscription row (implicit, never written)
-    FREE --> TRIALING: start trial (one-time per owner)
+    FREE --> TRIALING: start trial (one-time per shop)
     FREE --> PENDING: payment submitted
     FREE --> ACTIVE: admin assign / payment verified
     TRIALING --> PENDING: payment submitted
     TRIALING --> ACTIVE: payment verified before period end
-    TRIALING --> PAST_DUE: periodEnd lapsed (7-day grace)
+    TRIALING --> FREE: periodEnd lapsed (trial ends → Free, no grace)
     ACTIVE --> PENDING: payment submitted (re-purchase after lapse)
     ACTIVE --> PAST_DUE: periodEnd lapsed (7-day grace)
     ACTIVE --> CANCELLED: cancelAtPeriodEnd + period lapsed
@@ -124,13 +126,21 @@ stateDiagram-v2
   move until the payment is VERIFIED. Submitting a payment moves a non-live
   shop (first purchase, or re-purchase after lapse) to PENDING; a renewal of an
   in-period plan leaves the status alone so entitlements never flicker.
-- **PAST_DUE** = `periodEnd` lapsed, within `graceEnd = periodEnd + 7 days`.
+- **TRIALING** = the one-time 14-day Professional trial, **one per SHOP** (an
+  owner with two shops may trial each once — the trial path row-locks the
+  `Shop` row and has no owner-wide query). When `periodEnd` lapses the clock
+  moves the row **straight to FREE** — Free plan, Free entitlements,
+  `graceEnd = NULL` — so Professional entitlements last exactly 14 days and
+  the paid-renewal grace mechanism can never extend a trial.
+- **PAST_DUE** = `periodEnd` lapsed **on a paid plan**, within
+  `graceEnd = periodEnd + 7 days`.
   Full paid entitlements are retained; the UI shows a warning.
 - **GRACE_PERIOD** = a renewal payment **failed** while overdue. Entered only
   by `openFailedRenewalGrace()` (gateway `failed` callback or admin rejection
   via the shared `openGraceForFailedRenewal()` helper): a 7-day window from the
   failure time that never shortens an existing later `graceEnd`. The clock
-  carries it forward to EXPIRED only.
+  carries it forward to EXPIRED only. **Never from TRIALING** — both helpers
+  no-op on a trial.
 - **EXPIRED / CANCELLED / FREE → entitlements fall back to Free**
   (`isFallbackStatus`); period dates stay for history and no data is touched.
 - **SUSPENDED** = Super Admin cut-off (abuse, non-payment beyond terms,
@@ -258,16 +268,18 @@ admin: platform) — the UI never decides access.
 
 ## 10. Testing strategy
 
-- **Now (green):** `npm run checks:subscriptions` — 124 pure unit checks
+- **Now (green):** `npm run checks:subscriptions` — 134 pure unit checks
   (registry, the approved plan matrix + prices, resolution, limits, the
-  nine-state lifecycle machine, HMAC verification, zod schemas) + source
+  nine-state lifecycle machine incl. the trial→FREE path, HMAC verification,
+  zod schemas) + source
   scans (schema ↔ artifact column counts, transaction boundaries, exact
   guards, FK validation, DB CHECKs, route guards, gates, review-only
-  artifacts, no provider hardcoding, no secret values, no data deletion, no
+  artifacts, two-tier post-flight + D20 independence, no provider
+  hardcoding, no secret values, no data deletion, no
   annual billing, dashboard wiring).
 - **Gated (pending approval):** `npm run checks:subscriptions:live` — 30
   behavioural scenarios against a running server: API authorization, one-time
-  trial, trial expiry → grace → EXPIRED, **concurrent** publish limits,
+  trial per shop, trial expiry → **FREE (no grace)**, **concurrent** publish limits,
   media caps, manual payment verification, **duplicate signed webhooks**,
   downgrade with data preservation, suspend/unsuspend write blocking,
   overrides, Super Admin independence, plus a start-vs-end baseline restore

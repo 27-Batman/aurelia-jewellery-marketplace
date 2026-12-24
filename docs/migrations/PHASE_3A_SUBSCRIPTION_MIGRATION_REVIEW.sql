@@ -5,7 +5,11 @@
  * ============================================================================
  *
  * File:    docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql
- * Version: 3 (2026-12-23) — review round 3, findings 1-4 (see §CHANGELOG)
+ * Version: 3 (2026-12-23) — review round 3, findings 1-4, PLUS the round-4
+ *          corrections folded into this file: D20 independence from the Phase
+ *          3 SEO migration, first-install-only seed post-flight, explicit
+ *          ok/FAIL rows, and the documented binary-MB unit convention
+ *          (see §CHANGELOG).
  *
  * Status:  REVIEW ONLY. The live database does NOT contain any of the six
  *          subscription tables, either enum type, or any Plan/PlanFeature row
@@ -50,9 +54,21 @@
  *   Section C  Seed: 3 plans (Free 0 / Growth 1499 / Professional 3499 NPR —
  *              prices unchanged) and 57 PlanFeature rows (19 keys x 3 plans)
  *              for the APPROVED plan matrix, ON CONFLICT DO NOTHING.
- *   Section D  Post-flight: verifies every object, the exact expected counts,
- *              the approved matrix values, the seven CHECK definitions and
- *              the eight secondary index definitions.
+ *   Section D  Post-flight, in TWO tiers:
+ *              ALWAYS (exact schema/integrity — unchanged by any admin edit):
+ *                the six tables, both enum label orders, 8 FKs, the seven
+ *                CHECK definitions, seed SHAPE (3 plans / 57 rows / 19 keys
+ *                each), referential integrity, the six unique indexes and the
+ *                eight secondary index definitions.
+ *              FIRST-INSTALL (the approved seed VALUES): prices, enabled
+ *                counts, the matrix rows, and "the seed created no rows" —
+ *                asserted exactly when this run classified the database
+ *                FRESH. On a re-run (APPLIED) they report 'ok (re-run: …)'
+ *                instead of failing, because Super Admin may legitimately
+ *                have edited plan prices/entitlements, or the system may now
+ *                hold live subscription rows.
+ *              Every row prints an explicit 'ok' / 'FAIL' (a failing check
+ *              can never vanish as a missing row).
  *   Section E  Rollback (review only): requires an explicit pg_dump export
  *              first and prints a data-loss warning.
  *
@@ -127,6 +143,43 @@
  *         order — Subscription_planId c|r, SubscriptionPayment_planId c|r,
  *         SubscriptionPayment_subscriptionId c|n — matching the DDL, which
  *         matches prisma/schema.prisma (Restrict / Restrict / SetNull).
+ *
+ * CHANGELOG — v3 corrections (review round 4, 2026-12-23):
+ *   1. [D20 independence] D20 used to verify that the PHASE 3 SEO artifact's
+ *      SeoMeta table existed — a dependency on a SEPARATE, unexecuted
+ *      migration: on any database where Phase 3 SEO has not run (i.e. every
+ *      database today), D20 silently returned no row at all. D20 now
+ *      verifies Phase 3A's OWN six unique indexes (name + ordered columns)
+ *      and no SQL in this file references any Phase 3 SEO object (this
+ *      changelog is the only place the old dependency is named, in past
+ *      tense). Both migrations stay independent; neither probes the other.
+ *   2. [Post-flight first-install vs re-run] D9-D15 (approved prices /
+ *      enabled counts / matrix values) and D16-D17 ("the seed created no
+ *      rows") are FIRST-INSTALL checks. They assert the approved seed
+ *      exactly when this run classified the database FRESH; on a re-run
+ *      against an already-applied database they report
+ *      'ok (re-run: …)' and never fail because Super Admin legitimately
+ *      edited plan prices/entitlements or live subscription rows now exist.
+ *      Exact SCHEMA verification (D1-D8, D18-D21) is unchanged and stays
+ *      enforced on every run. The run state comes from pg_temp.ph3a_state,
+ *      which is now kept for the whole session (NOT ON COMMIT DROP) so it
+ *      survives the COMMIT that closes Section C; if Section D runs in a
+ *      separate session a prologue (D0) stamps it 'UNKNOWN' and the gated
+ *      rows report SKIP (same convention as D5/D21). The prologue exists
+ *      because PostgreSQL resolves pg_temp relations/functions at PLAN time —
+ *      it creates only session-local TEMP objects, never project data.
+ *   3. [Explicit rows] Every Section D row now prints 'ok' or 'FAIL' via
+ *      CASE — the WHERE-style rows (the defect class D20 exhibited) could
+ *      disappear silently when their predicate failed.
+ *   4. [Trial rules — application layer, docs and tests; NO schema change]
+ *      one trial per SHOP (not per owner), Professional entitlements for
+ *      exactly 14 days, automatic return to Free when the trial expires,
+ *      and the paid-renewal grace window (PAST_DUE / GRACE_PERIOD) can
+ *      never extend a trial. See docs/SUBSCRIPTION_LIFECYCLE.md §3.
+ *   5. [Storage unit] "Aurelia's binary MB convention" is now documented
+ *      explicitly wherever the unit appears: MB always means the BINARY
+ *      megabyte (1 MB = 1,048,576 bytes) and GB = 1024 MB, matching every
+ *      upload cap. APPROVED VALUES UNCHANGED (500 / 5120 / 20480).
  *
  * SOURCE OF TRUTH: prisma/schema.prisma (validated). This file was written
  *   FROM the schema, not the reverse; checks-subscriptions.ts asserts the two
@@ -451,9 +504,13 @@ BEGIN
     RAISE NOTICE 'PHASE_3A: % database detected — guards passed, proceeding to DDL.', v_state;
   END IF;
 
-  -- Stash for A3/A4 (a transient table would be dropped by COMMIT/ROLLBACK,
-  -- but we are inside the transaction, so it lives exactly as long as needed).
-  CREATE TEMP TABLE ph3a_state ON COMMIT DROP AS SELECT v_state AS state;
+  -- Stash for A3/A4 and for Section D's first-install vs re-run distinction.
+  -- A plain TEMP table — NOT ON COMMIT DROP — so it SURVIVES the COMMIT that
+  -- closes Section C; it lives exactly as long as this psql session (dropped
+  -- automatically when the session ends). DROP first so a second run in the
+  -- same session re-stamps instead of erroring.
+  DROP TABLE IF EXISTS pg_temp.ph3a_state;
+  CREATE TEMP TABLE ph3a_state AS SELECT v_state AS state;
 END $$;
 
 -- --------------------------------------------------- A3 exact verification
@@ -919,10 +976,12 @@ END $$;
  *       SEO-managed pages   Basic / 250 / 1,000    redirects  0 / 50 / 500
  *     Unit note: media.storage_limit is stored in MB — the SINGLE storage
  *     unit used by the UI label, the entitlement registry, this seed and the
- *     enforcement conversion (round-3 finding 4). 1 MB = 1,048,576 bytes —
+ *     enforcement conversion (round-3 finding 4). This is "Aurelia's binary
+ *     MB convention": 1 MB = 1,048,576 bytes —
  *     the same binary MB every upload cap in src/lib/media.ts uses — and
  *     GB = 1024 MB, so 500 / 5120 / 20480 MB are exactly the APPROVED
- *     500 MB / 5 GB / 20 GB matrix (values unchanged). 20 GB expressed in
+ *     500 MB / 5 GB / 20 GB matrix (values unchanged; round 4 confirmed the
+ *     terminology only). 20 GB expressed in
  *     bytes (21,474,836,480) overflows the INTEGER column, so the value is
  *     stored as MB; src/lib/subscription.ts converts to bytes at the enforcement
  *     point. Every other *_limit key is a plain count.
@@ -1032,138 +1091,252 @@ COMMIT;
 /* ===========================================================================
  * SECTION D — POST-FLIGHT VERIFICATION (read-only, outside the transaction)
  * -------------------------------------------------------------------------
- * Every row must say 'ok'. Any 'FAIL' means the apply is incomplete —
- * roll back (Section E) or repair; do not start the server against it.
+ * TWO TIERS; every row prints an explicit 'ok' or 'FAIL' — a failing check
+ * can never vanish as a missing row (round-4 correction).
+ *
+ *   ALWAYS (D1-D8, D18-D21) — exact schema/integrity: tables, enum label
+ *     orders, FKs, CHECK definitions, seed SHAPE (3 plans / 57 rows / 19
+ *     keys each — the same shape A3.6 enforces), referential integrity and
+ *     the unique + secondary index definitions. Unchanged by any admin
+ *     edit. 'FAIL' means the apply is incomplete — roll back (Section E)
+ *     or repair; do not start the server against it.
+ *
+ *   FIRST-INSTALL (D9-D17) — the approved seed VALUES (prices, enabled
+ *     counts, matrix rows) and "the seed created no rows". Asserted
+ *     exactly when this run classified the database FRESH
+ *     (pg_temp.ph3a_state = 'FRESH'). On a RE-RUN against an
+ *     already-applied database they report 'ok (re-run: …)' and never
+ *     FAIL: Super Admin may legitimately have edited plan prices or
+ *     entitlements, and the system may now hold live subscription rows
+ *     the seed never created. The run state survives the Section C COMMIT
+ *     because ph3a_state is a session-scoped temp table; when Section D is
+ *     run in a separate session a prologue (D0) stamps ph3a_state 'UNKNOWN'
+ *     and the gated rows report SKIP (the same convention as D5/D21).
+ *
+ * D20 deliberately checks Phase 3A's OWN objects only. This artifact never
+ * probes the Phase 3 SEO migration's objects: that migration is separate,
+ * unexecuted and independent — neither file depends on the other.
  * =========================================================================== */
 
-SELECT 'D1 all 6 tables exist' AS check, 'ok' AS result
-  WHERE (SELECT COUNT(*) FROM information_schema.tables
-          WHERE table_schema='public'
-            AND table_name IN ('Plan','PlanFeature','Subscription','SubscriptionPayment',
-                               'SubscriptionEvent','EntitlementOverride')) = 6
+-- D0 — session prologue (session-local TEMP objects ONLY; never touches the
+-- project schema or data). PostgreSQL resolves pg_temp relations and functions
+-- at PLAN time, so they must exist before the big SELECT below is parsed —
+-- including in a session that runs Section D ALONE. A full run (Sections A-C
+-- in this session) already has ph3a_state and both helpers: this block is a
+-- no-op there (guarded by to_regclass / to_regprocedure). A split session gets
+-- ph3a_state stamped 'UNKNOWN' (the gated rows then report SKIP) plus STUB
+-- helpers that are never called while state = 'UNKNOWN'.
+DO $$
+BEGIN
+  IF to_regclass('pg_temp.ph3a_state') IS NULL THEN
+    EXECUTE 'CREATE TEMP TABLE ph3a_state AS SELECT ''UNKNOWN'' AS state';
+  END IF;
+  IF to_regprocedure('pg_temp.ph3a_checks_ok()') IS NULL THEN
+    EXECUTE 'CREATE FUNCTION pg_temp.ph3a_checks_ok() RETURNS boolean LANGUAGE sql STABLE AS ''SELECT false''';
+  END IF;
+  IF to_regprocedure('pg_temp.ph3a_idxs_ok()') IS NULL THEN
+    EXECUTE 'CREATE FUNCTION pg_temp.ph3a_idxs_ok() RETURNS boolean LANGUAGE sql STABLE AS ''SELECT false''';
+  END IF;
+END $$;
+
+SELECT 'D1 all 6 tables exist' AS check,
+       CASE WHEN (SELECT COUNT(*) FROM information_schema.tables
+                   WHERE table_schema='public'
+                     AND table_name IN ('Plan','PlanFeature','Subscription','SubscriptionPayment',
+                                        'SubscriptionEvent','EntitlementOverride')) = 6
+            THEN 'ok' ELSE 'FAIL' END AS result
 UNION ALL
-SELECT 'D2 SubscriptionStatus labels + order', 'ok'
-  WHERE (SELECT ARRAY_TO_STRING(ARRAY(
-          SELECT e.enumlabel FROM pg_enum e
-          JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
-          WHERE n.nspname='public' AND t.typname='SubscriptionStatus'
-          ORDER BY e.enumsortorder), ','))
-        = 'FREE,TRIALING,PENDING,ACTIVE,PAST_DUE,GRACE_PERIOD,CANCELLED,EXPIRED,SUSPENDED'
+SELECT 'D2 SubscriptionStatus labels + order',
+       CASE WHEN (SELECT ARRAY_TO_STRING(ARRAY(
+                   SELECT e.enumlabel FROM pg_enum e
+                   JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
+                   WHERE n.nspname='public' AND t.typname='SubscriptionStatus'
+                   ORDER BY e.enumsortorder), ','))
+                 = 'FREE,TRIALING,PENDING,ACTIVE,PAST_DUE,GRACE_PERIOD,CANCELLED,EXPIRED,SUSPENDED'
+            THEN 'ok' ELSE 'FAIL' END
 UNION ALL
-SELECT 'D3 PaymentStatus labels + order', 'ok'
-  WHERE (SELECT ARRAY_TO_STRING(ARRAY(
-          SELECT e.enumlabel FROM pg_enum e
-          JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
-          WHERE n.nspname='public' AND t.typname='PaymentStatus'
-          ORDER BY e.enumsortorder), ','))
-        = 'PENDING,VERIFIED,REJECTED'
+SELECT 'D3 PaymentStatus labels + order',
+       CASE WHEN (SELECT ARRAY_TO_STRING(ARRAY(
+                   SELECT e.enumlabel FROM pg_enum e
+                   JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace
+                   WHERE n.nspname='public' AND t.typname='PaymentStatus'
+                   ORDER BY e.enumsortorder), ','))
+                 = 'PENDING,VERIFIED,REJECTED'
+            THEN 'ok' ELSE 'FAIL' END
 UNION ALL
-SELECT 'D4 8 foreign keys present', 'ok'
-  WHERE (SELECT COUNT(*) FROM pg_constraint con
-          JOIN pg_class c ON c.oid=con.conrelid
-          WHERE con.contype='f' AND c.relname IN
-            ('PlanFeature','Subscription','SubscriptionPayment','SubscriptionEvent','EntitlementOverride')) = 8
+SELECT 'D4 8 foreign keys present',
+       CASE WHEN (SELECT COUNT(*) FROM pg_constraint con
+                   JOIN pg_class c ON c.oid=con.conrelid
+                   WHERE con.contype='f' AND c.relname IN
+                     ('PlanFeature','Subscription','SubscriptionPayment','SubscriptionEvent','EntitlementOverride')) = 8
+            THEN 'ok' ELSE 'FAIL' END
 UNION ALL
 SELECT 'D5 7 CHECK constraints: name + exact definition + validated',
-       CASE WHEN to_regprocedure('pg_temp.ph3a_checks_ok()') IS NULL
-              THEN 'SKIP (run in the same session as Section A)'
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
             WHEN pg_temp.ph3a_checks_ok() THEN 'ok'
             ELSE 'FAIL' END
 UNION ALL
-SELECT 'D6 plan count = 3', 'ok' WHERE (SELECT COUNT(*) FROM "Plan") = 3
+SELECT 'D6 plan count = 3',
+       CASE WHEN (SELECT COUNT(*) FROM "Plan") = 3 THEN 'ok' ELSE 'FAIL' END
 UNION ALL
-SELECT 'D7 feature count = 57 (19 keys x 3 plans)', 'ok'
-  WHERE (SELECT COUNT(*) FROM "PlanFeature") = 57
+SELECT 'D7 feature count = 57 (19 keys x 3 plans)',
+       CASE WHEN (SELECT COUNT(*) FROM "PlanFeature") = 57 THEN 'ok' ELSE 'FAIL' END
 UNION ALL
-SELECT 'D8 every plan has exactly 19 keys', 'ok'
-  WHERE (SELECT COUNT(*) FROM (SELECT "planId" FROM "PlanFeature"
-           GROUP BY "planId" HAVING COUNT(DISTINCT key) = 19) t) = 3
+SELECT 'D8 every plan has exactly 19 keys',
+       CASE WHEN (SELECT COUNT(*) FROM (SELECT "planId" FROM "PlanFeature"
+                    GROUP BY "planId" HAVING COUNT(DISTINCT key) = 19) t) = 3
+            THEN 'ok' ELSE 'FAIL' END
 UNION ALL
-SELECT 'D9 prices 0/1499/3499 (approved, unchanged)', 'ok'
-  WHERE (SELECT STRING_AGG(code||'='||priceMonthly::text, ',' ORDER BY sortOrder)
-           FROM "Plan") = 'free=0,growth=1499,professional=3499'
+SELECT 'D9 prices 0/1499/3499 (approved seed — first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: seed values not re-verified — plan prices/entitlements may have been edited by Super Admin)'
+            WHEN (SELECT STRING_AGG(code||'='||"priceMonthly"::text, ',' ORDER BY "sortOrder")
+                    FROM "Plan") = 'free=0,growth=1499,professional=3499'
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D10 enabled key counts 8/15/19', 'ok'
-  WHERE (SELECT STRING_AGG(p.code||'='||n::text, ',' ORDER BY p.sortOrder) FROM (
-          SELECT f."planId", COUNT(*) FILTER (WHERE f.enabled) AS n
-            FROM "PlanFeature" f GROUP BY f."planId") k
-          JOIN "Plan" p ON p.id = k."planId") = 'free=8,growth=15,professional=19'
+SELECT 'D10 enabled key counts 8/15/19 (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: seed values not re-verified — plan prices/entitlements may have been edited by Super Admin)'
+            WHEN (SELECT STRING_AGG(p.code||'='||n::text, ',' ORDER BY p."sortOrder") FROM (
+                  SELECT f."planId", COUNT(*) FILTER (WHERE f.enabled) AS n
+                    FROM "PlanFeature" f GROUP BY f."planId") k
+                  JOIN "Plan" p ON p.id = k."planId") = 'free=8,growth=15,professional=19'
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D11 matrix: published products 30/250/1000', 'ok'
-  WHERE (SELECT STRING_AGG(p.code||'='||f."limitValue"::text, ',' ORDER BY p.sortOrder)
-           FROM "PlanFeature" f JOIN "Plan" p ON p.id=f.planId
-          WHERE f.key='products.published_limit') = 'free=30,growth=250,professional=1000'
+SELECT 'D11 matrix: published products 30/250/1000 (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: seed values not re-verified — plan prices/entitlements may have been edited by Super Admin)'
+            WHEN (SELECT STRING_AGG(p.code||'='||f."limitValue"::text, ',' ORDER BY p."sortOrder")
+                    FROM "PlanFeature" f JOIN "Plan" p ON p.id=f."planId"
+                   WHERE f.key='products.published_limit') = 'free=30,growth=250,professional=1000'
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D12 matrix: branches 1/3/10 and staff seats 0/2/10', 'ok'
-  WHERE (SELECT STRING_AGG(f.key||'='||p.code||'='||COALESCE(f."limitValue"::text,'unlimited'), ',')
-           FROM "PlanFeature" f JOIN "Plan" p ON p.id=f.planId
-          WHERE f.key IN ('branches.limit','staff.seat_limit')) IS NOT NULL
-    AND (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f.planId
-          WHERE (f.key='branches.limit' AND ((p.code='free' AND f."limitValue"=1)
-                                          OR (p.code='growth' AND f."limitValue"=3)
-                                          OR (p.code='professional' AND f."limitValue"=10)))
-             OR (f.key='staff.seat_limit' AND ((p.code='free' AND f."limitValue"=0)
-                                           OR (p.code='growth' AND f."limitValue"=2)
-                                           OR (p.code='professional' AND f."limitValue"=10)))) = 6
+SELECT 'D12 matrix: branches 1/3/10 and staff seats 0/2/10 (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: seed values not re-verified — plan prices/entitlements may have been edited by Super Admin)'
+            WHEN (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f."planId"
+                   WHERE (f.key='branches.limit' AND ((p.code='free' AND f."limitValue"=1)
+                                                   OR (p.code='growth' AND f."limitValue"=3)
+                                                   OR (p.code='professional' AND f."limitValue"=10)))
+                      OR (f.key='staff.seat_limit' AND ((p.code='free' AND f."limitValue"=0)
+                                                   OR (p.code='growth' AND f."limitValue"=2)
+                                                   OR (p.code='professional' AND f."limitValue"=10)))) = 6
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D13 matrix: media storage 500/5120/20480 MB', 'ok'
-  WHERE (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f.planId
-          WHERE f.key='media.storage_limit' AND (
-                (p.code='free'         AND f."limitValue"=500) OR
-                (p.code='growth'       AND f."limitValue"=5120) OR
-                (p.code='professional' AND f."limitValue"=20480))) = 3
+SELECT 'D13 matrix: media storage 500/5120/20480 MB (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: seed values not re-verified — plan prices/entitlements may have been edited by Super Admin)'
+            WHEN (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f."planId"
+                   WHERE f.key='media.storage_limit' AND (
+                         (p.code='free'         AND f."limitValue"=500) OR
+                         (p.code='growth'       AND f."limitValue"=5120) OR
+                         (p.code='professional' AND f."limitValue"=20480))) = 3
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D14 matrix: landing pages 0/5/20, homepage 4/10/unlimited', 'ok'
-  WHERE (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f.planId
-          WHERE (f.key='landingpages.limit' AND ((p.code='free' AND f.enabled=false AND f."limitValue"=0)
-                                             OR (p.code='growth' AND f."limitValue"=5)
-                                             OR (p.code='professional' AND f."limitValue"=20)))
-             OR (f.key='homepagesections.limit' AND ((p.code='free' AND f."limitValue"=4)
-                                                 OR (p.code='growth' AND f."limitValue"=10)
-                                                 OR (p.code='professional' AND f.enabled=true AND f."limitValue" IS NULL)))) = 6
+SELECT 'D14 matrix: landing pages 0/5/20, homepage 4/10/unlimited (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: seed values not re-verified — plan prices/entitlements may have been edited by Super Admin)'
+            WHEN (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f."planId"
+                   WHERE (f.key='landingpages.limit' AND ((p.code='free' AND f.enabled=false AND f."limitValue"=0)
+                                                       OR (p.code='growth' AND f."limitValue"=5)
+                                                       OR (p.code='professional' AND f."limitValue"=20)))
+                      OR (f.key='homepagesections.limit' AND ((p.code='free' AND f."limitValue"=4)
+                                                          OR (p.code='growth' AND f."limitValue"=10)
+                                                          OR (p.code='professional' AND f.enabled=true AND f."limitValue" IS NULL)))) = 6
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D15 matrix: SEO-managed pages Basic/250/1000, redirects 0/50/500', 'ok'
-  WHERE (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f.planId
-          WHERE (f.key='seo.pages_limit' AND ((p.code='free' AND f.enabled=false AND f."limitValue"=0)
-                                          OR (p.code='growth' AND f."limitValue"=250)
-                                          OR (p.code='professional' AND f."limitValue"=1000)))
-             OR (f.key='seo.redirect_limit' AND ((p.code='free' AND f."limitValue"=0)
-                                             OR (p.code='growth' AND f."limitValue"=50)
-                                             OR (p.code='professional' AND f."limitValue"=500)))) = 6
+SELECT 'D15 matrix: SEO-managed pages Basic/250/1000, redirects 0/50/500 (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: seed values not re-verified — plan prices/entitlements may have been edited by Super Admin)'
+            WHEN (SELECT COUNT(*) FROM "PlanFeature" f JOIN "Plan" p ON p.id=f."planId"
+                   WHERE (f.key='seo.pages_limit' AND ((p.code='free' AND f.enabled=false AND f."limitValue"=0)
+                                                   OR (p.code='growth' AND f."limitValue"=250)
+                                                   OR (p.code='professional' AND f."limitValue"=1000)))
+                      OR (f.key='seo.redirect_limit' AND ((p.code='free' AND f."limitValue"=0)
+                                                      OR (p.code='growth' AND f."limitValue"=50)
+                                                      OR (p.code='professional' AND f."limitValue"=500)))) = 6
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D16 no Subscription rows created by the seed', 'ok'
-  WHERE (SELECT COUNT(*) FROM "Subscription") = 0
+SELECT 'D16 no Subscription rows created by the seed (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: live subscription data may exist — first-install check)'
+            WHEN (SELECT COUNT(*) FROM "Subscription") = 0
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D17 no payment/event/override rows created by the seed', 'ok'
-  WHERE (SELECT (SELECT COUNT(*) FROM "SubscriptionPayment")
-              + (SELECT COUNT(*) FROM "SubscriptionEvent")
-              + (SELECT COUNT(*) FROM "EntitlementOverride")) = 0
+SELECT 'D17 no payment/event/override rows created by the seed (first-install check)',
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
+            WHEN (SELECT state FROM pg_temp.ph3a_state) = 'APPLIED'
+              THEN 'ok (re-run: live payment/event/override rows may exist — first-install check)'
+            WHEN (SELECT (SELECT COUNT(*) FROM "SubscriptionPayment")
+                    + (SELECT COUNT(*) FROM "SubscriptionEvent")
+                    + (SELECT COUNT(*) FROM "EntitlementOverride")) = 0
+              THEN 'ok'
+            ELSE 'FAIL' END
 UNION ALL
-SELECT 'D18 every PlanFeature references a real plan', 'ok'
-  WHERE (SELECT COUNT(*) FROM "PlanFeature" f
-          LEFT JOIN "Plan" p ON p.id = f.planId WHERE p.id IS NULL) = 0
+SELECT 'D18 every PlanFeature references a real plan',
+       CASE WHEN (SELECT COUNT(*) FROM "PlanFeature" f
+                   LEFT JOIN "Plan" p ON p.id = f."planId" WHERE p.id IS NULL) = 0
+            THEN 'ok' ELSE 'FAIL' END
 UNION ALL
-SELECT 'D19 no orphan subscription objects', 'ok'
-  WHERE (SELECT COUNT(*) FROM "Subscription" s
-          LEFT JOIN "Shop" sh ON sh.id = s.shopId WHERE sh.id IS NULL) = 0
+SELECT 'D19 no orphan subscription objects',
+       CASE WHEN (SELECT COUNT(*) FROM "Subscription" s
+                   LEFT JOIN "Shop" sh ON sh.id = s."shopId" WHERE sh.id IS NULL) = 0
+            THEN 'ok' ELSE 'FAIL' END
 UNION ALL
-SELECT 'D20 Phase 3 SEO objects untouched (SeoMeta still present)', 'ok'
-  WHERE EXISTS (SELECT 1 FROM information_schema.tables
-                 WHERE table_schema='public' AND table_name='SeoMeta')
+SELECT 'D20 6 unique indexes: name + ordered columns (Phase 3A objects only)',
+       CASE WHEN (SELECT STRING_AGG(ix.relname || '|' || (
+                     SELECT string_agg(a.attname, ',' ORDER BY k.ord)
+                       FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum), ','
+                     ORDER BY ix.relname COLLATE "C")
+              FROM pg_index i
+              JOIN pg_class c ON c.oid = i.indrelid
+              JOIN pg_class ix ON ix.oid = i.indexrelid
+             WHERE c.relname IN ('Plan','PlanFeature','Subscription','SubscriptionPayment',
+                                 'SubscriptionEvent','EntitlementOverride')
+               AND i.indisunique AND NOT i.indisprimary)
+           = 'EntitlementOverride_shopId_key_key|shopId,key,PlanFeature_planId_key_key|planId,key,Plan_code_key|code,SubscriptionPayment_externalEventId_key|externalEventId,SubscriptionPayment_idempotencyKey_key|idempotencyKey,Subscription_shopId_key|shopId'
+            THEN 'ok' ELSE 'FAIL' END
 UNION ALL
 SELECT 'D21 8 secondary indexes: name/table/columns/unique/valid/definition',
-       CASE WHEN to_regprocedure('pg_temp.ph3a_idxs_ok()') IS NULL
-              THEN 'SKIP (run in the same session as Section A)'
+       CASE WHEN (SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'
+              THEN 'SKIP (run Sections A-D in one session)'
             WHEN pg_temp.ph3a_idxs_ok() THEN 'ok'
             ELSE 'FAIL' END;
 
 -- Row counts of the seeded data, for the operator's record:
-SELECT p.code, p.priceMonthly,
+SELECT p.code, p."priceMonthly",
        COUNT(f.id) AS feature_rows,
        COUNT(f.id) FILTER (WHERE f.enabled) AS enabled_rows
-  FROM "Plan" p LEFT JOIN "PlanFeature" f ON f.planId = p.id
- GROUP BY p.code, p.priceMonthly
- ORDER BY p.sortOrder;
+  FROM "Plan" p LEFT JOIN "PlanFeature" f ON f."planId" = p.id
+ GROUP BY p.code, p."priceMonthly", p."sortOrder"
+ ORDER BY p."sortOrder";
 
 
 /* ===========================================================================

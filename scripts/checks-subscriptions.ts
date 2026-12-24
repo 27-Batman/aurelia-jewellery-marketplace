@@ -279,10 +279,18 @@ function main() {
   check('state: an existing later graceEnd is never shortened by a new failure',
     openFailedRenewalGrace(st({ status: 'PAST_DUE', periodEnd: days(-2), graceEnd: days(20) }), days(0)).graceEnd?.getTime() ===
     days(20).getTime());
-  check('state: trial expiry path (TRIALING past end → PAST_DUE → EXPIRED)',
+  check('state: trial expiry → FREE immediately (no PAST_DUE, no grace, no EXPIRED) (round 4)',
     (() => { const t = nextSubscriptionState(st({ status: 'TRIALING', periodEnd: days(-1) }), days(0));
-      const e = nextSubscriptionState(st({ status: 'PAST_DUE', periodEnd: days(-30), graceEnd: days(-20) }), days(0));
-      return t.status === 'PAST_DUE' && e.status === 'EXPIRED'; })());
+      const late = nextSubscriptionState(st({ status: 'TRIALING', periodEnd: days(-99) }), days(0));
+      const cancelled = nextSubscriptionState(st({ status: 'TRIALING', periodEnd: days(-1), cancelAtPeriodEnd: true }), days(0));
+      return t.status === 'FREE' && t.graceEnd === null &&
+             late.status === 'FREE' && late.graceEnd === null &&
+             cancelled.status === 'FREE'; })());
+  check('state: paid-renewal grace NEVER opens for a trial (round 4)',
+    (() => { const r = openFailedRenewalGrace(st({ status: 'TRIALING', periodEnd: days(-1) }), days(0));
+      return r.status === 'TRIALING' && r.graceEnd === null; })() &&
+    // a lapsed trial also never re-enters PAST_DUE via the clock
+    nextSubscriptionState(st({ status: 'TRIALING', periodEnd: days(-2), graceEnd: days(5) }), days(0)).status === 'FREE');
   check('state: idempotent (second run on its own output changes nothing)',
     (() => { const a = nextSubscriptionState(st({ periodEnd: days(-30) }), days(0));
       const b = nextSubscriptionState({ ...st({ periodEnd: days(-30) }), ...a }, days(0));
@@ -433,6 +441,46 @@ function main() {
     artifact.includes('SubscriptionEvent_shopId_createdAt_idx|SubscriptionEvent|shopId,createdAt|false|true|CREATE INDEX "SubscriptionEvent_shopId_createdAt_idx" ON public."SubscriptionEvent" USING btree ("shopId", "createdAt")') &&
     artifact.includes('CREATE INDEX IF NOT EXISTS "SubscriptionEvent_type_idx"'));
 
+  // ---------------------------------------------- round-4 corrections (v3)
+  check('artifact: D20 checks Phase 3A unique indexes — NO SeoMeta / Phase 3 SEO dependency (round 4)',
+    artifact.includes("D20 6 unique indexes: name + ordered columns (Phase 3A objects only)") &&
+    artifact.includes('EntitlementOverride_shopId_key_key|shopId,key,PlanFeature_planId_key_key|planId,key,Plan_code_key|code,SubscriptionPayment_externalEventId_key|externalEventId,SubscriptionPayment_idempotencyKey_key|idempotencyKey,Subscription_shopId_key|shopId') &&
+    !/'SeoMeta'/.test(artifact) && !/table_name\s*=\s*'SeoMeta'/.test(artifact) && // only the changelog may name it
+    artifact.includes('probes the Phase 3 SEO migration'));
+  check('artifact: post-flight is two-tier — always-on schema rows + first-install seed rows (round 4)',
+    artifact.includes('TWO TIERS') &&
+    artifact.includes('FIRST-INSTALL (the approved seed VALUES)') &&
+    artifact.includes("D9 prices 0/1499/3499 (approved seed — first-install check)") &&
+    artifact.includes("D16 no Subscription rows created by the seed (first-install check)"));
+  check('artifact: seed-value rows report ok (re-run: …) on an APPLIED DB instead of failing (round 4)',
+    (artifact.match(/ok \(re-run: /g) ?? []).length >= 9 &&
+    artifact.includes('plan prices/entitlements may have been edited by Super Admin'));
+  check('artifact: exact SCHEMA rows stay enforced on every run — no first-install escape (round 4)',
+    artifact.includes("D1 all 6 tables exist") && artifact.includes("D5 7 CHECK constraints") &&
+    artifact.includes("D18 every PlanFeature references a real plan") &&
+    artifact.includes("D21 8 secondary indexes") &&
+    !/D1 all 6 tables exist'[\s\S]{0,120}?re-run/.test(artifact));
+  check('artifact: every Section D row prints explicit ok/FAIL — no WHERE-style silent rows (round 4)',
+    !/, 'ok' WHERE/.test(artifact) && !/,\s*'ok'\s*\r?\n\s*WHERE/.test(artifact) &&
+    artifact.includes("THEN 'ok' ELSE 'FAIL' END"));
+  check('artifact: ph3a_state survives the Section C COMMIT (no ON COMMIT DROP) and is re-stamped safely (round 4)',
+    !/CREATE TEMP TABLE ph3a_state ON COMMIT DROP/.test(artifact) &&
+    artifact.includes('DROP TABLE IF EXISTS pg_temp.ph3a_state;') &&
+    artifact.includes('kept for the whole session (NOT ON COMMIT DROP)'));
+  check('artifact: Section D prologue makes a split session plan-able and SKIP-safe (round 4)',
+    artifact.includes('D0 — session prologue') &&
+    artifact.includes("CREATE TEMP TABLE ph3a_state AS SELECT ''UNKNOWN'' AS state") &&
+    artifact.includes('CREATE FUNCTION pg_temp.ph3a_checks_ok()') &&
+    artifact.includes('CREATE FUNCTION pg_temp.ph3a_idxs_ok()') &&
+    artifact.includes("(SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'") &&
+    (artifact.match(/SKIP \(run Sections A-D in one session\)/g) ?? []).length === 11);
+  check('storage unit: "Aurelia\'s binary MB convention" documented in artifact + code, values unchanged (round 4)',
+    artifact.includes("Aurelia's binary MB convention") &&
+    artifact.includes('1 MB = 1,048,576 bytes') &&
+    read('src/lib/entitlements.ts').includes("Aurelia's binary MB convention") &&
+    read('src/lib/subscription.ts').includes("Aurelia's binary MB convention") &&
+    artifact.includes('APPROVED VALUES UNCHANGED (500 / 5120 / 20480)'));
+
   const seedValues = (key: string): string[] => {
     const re = new RegExp(`'${key.replace(/\./g, '\\.')}\\s*'\\s*,\\s*(true|false)\\s*,\\s*(NULL::int|\\d+)`, 'g');
     return Array.from(artifact.matchAll(re), (m) => `${m[1]}/${m[2]}`);
@@ -561,9 +609,18 @@ function main() {
     svc.includes('flagsMemo') && svc.includes('information_schema') && svc.includes('=== 6'));
   check('service: lifecycle writes guarded by status match (single transition wins)',
     svc.includes('where: { id: row.id, status: row.status }') && svc.includes("actor: 'system'"));
-  check('service: trial eligibility row-locks the OWNER (one-time rule)',
-    svc.includes('SELECT id FROM "User" WHERE id = ${shop.ownerId} FOR UPDATE') &&
-    svc.includes('usedElsewhere'));
+  check('service: trial row-locks the SHOP — one trial per SHOP, no owner-wide rule (round 4)',
+    svc.includes('SELECT id FROM "Shop" WHERE id = ${shopId} FOR UPDATE') &&
+    !svc.includes('SELECT id FROM "User" WHERE id = ${shop.ownerId} FOR UPDATE') &&
+    !svc.includes('usedElsewhere') &&
+    !/trialUsed:\s*true,\s*shop:\s*\{\s*ownerId/.test(svc) &&
+    svc.includes('This shop has already used its one-time 14-day trial.') &&
+    !svc.includes('This account has already used its one-time 14-day trial.'));
+  check('service: returning to FREE puts the row back on the Free plan (trial expiry) (round 4)',
+    svc.includes('const toFree = next.status === \'FREE\' && row.status !== \'FREE\' && row.plan.priceMonthly > 0') &&
+    svc.includes('where: { code: FREE_PLAN_CODE }, select: { id: true }') &&
+    svc.includes('planId: freePlan.id, periodEnd: null, cancelAtPeriodEnd: false') &&
+    read('src/components/subscription-panels.tsx').includes('one trial per shop, 14 days'));
   check('service: published-capacity gate locks the Shop row inside the caller transaction',
     svc.includes('SELECT id FROM "Shop" WHERE id = ${shopId} FOR UPDATE') &&
     svc.includes('Prisma.TransactionClient'));
@@ -586,10 +643,12 @@ function main() {
     svc.includes('openFailedRenewalGrace') &&
     webhookRoute.includes('openGraceForFailedRenewal(tx, d.shop_id') &&
     webhookRoute.includes("status: 'REJECTED'"));
-  check('service: grace helper no-ops on Free plans, running periods and IMMUTABLE states',
+  check('service: grace helper no-ops on Free plans, running periods, TRIALING and IMMUTABLE states',
     svc.includes('sub.plan.priceMonthly === 0) return false') &&
+    svc.includes("sub.status === 'TRIALING') return false") &&
     svc.includes('sub.periodEnd.getTime() > failedAt.getTime()) return false') &&
-    svc.includes('isFallbackStatus(sub.status) || isSuspended(sub.status)) return false'));
+    svc.includes('isFallbackStatus(sub.status) || isSuspended(sub.status)) return false') &&
+    svc.includes("notIn: ['TRIALING', 'FREE', 'CANCELLED', 'EXPIRED', 'SUSPENDED']"));
 
   // ------------------------------------------------------------ policy scans
   const allSubSources = [

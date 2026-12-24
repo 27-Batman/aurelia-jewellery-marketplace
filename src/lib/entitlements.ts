@@ -114,7 +114,9 @@ export type OverrideLike = { key: string; enabled: boolean; limitValue: number |
  *
  *  FREE          implicit: shop exists, no Subscription row (documented choice);
  *                also used explicitly after choose_free / a rejected payment.
- *  TRIALING      one-time 14-day Professional trial.
+ *  TRIALING      one-time 14-day Professional trial — ONE PER SHOP (an owner
+ *                with two shops may trial each once); ends by the clock and
+ *                returns automatically to FREE (never through grace/PAST_DUE).
  *  PENDING       a payment was submitted and is awaiting verification; the plan
  *                is NOT active yet, entitlements stay at the current plan.
  *  ACTIVE        paid and inside the current period.
@@ -157,8 +159,9 @@ export const SUBSCRIPTION_STATUSES: readonly SubscriptionStatusName[] = [
 
 const mk = (enabled: boolean, limit: number | null): EntitlementValue => ({ enabled, limit });
 
-/** The unit `media.storage_limit` is stored and resolved in: MB — 1 MB =
- *  1,048,576 bytes, the same binary MB every upload cap uses (see note). */
+/** The unit `media.storage_limit` is stored and resolved in: MB — under
+ *  **Aurelia's binary MB convention**, 1 MB = 1,048,576 bytes,
+ *  GB = 1024 MB — the same binary MB every upload cap uses (see note). */
 export const MB = 1_048_576;
 
 /**
@@ -169,7 +172,8 @@ export const MB = 1_048_576;
  *
  * UNIT NOTE: `media.storage_limit` is an MB count (500 / 5120 / 20480) — the
  * SINGLE storage unit used by the UI label, this registry, the migration seed
- * and the enforcement conversion (1 MB = 1,048,576 bytes; GB = 1024 MB, so the
+ * and the enforcement conversion — under **Aurelia's binary MB convention**
+ * (1 MB = 1,048,576 bytes; GB = 1024 MB, so the
  * values are exactly the approved 500 MB / 5 GB / 20 GB matrix) — not bytes:
  * 20 GB expressed in bytes (21,474,836,480) overflows the INTEGER `limitValue`
  * column. `mediaStorageLimit()` in ./subscription.ts converts to bytes at the
@@ -344,12 +348,18 @@ export const graceEndFrom = (periodEnd: Date, graceDays: number = GRACE_DAYS): D
  *  - FREE / CANCELLED / EXPIRED / SUSPENDED → never move (explicit action only).
  *  - periodEnd NULL (permanent Free) → never move.
  *  - period in the future → unchanged (TRIALING / ACTIVE / PENDING stay).
+ *  - period lapsed + TRIALING → FREE immediately, graceEnd NULL: the trial
+ *    ends by the clock and returns to Free automatically — NO PAST_DUE, no
+ *    grace window, no EXPIRED (round-4 correction: a trial is never extended
+ *    by the paid-renewal grace mechanism; it also returns to Free before the
+ *    cancelAtPeriodEnd branch, which a trial never sets).
  *  - period lapsed + cancelAtPeriodEnd → CANCELLED (terminal).
- *  - period lapsed, within graceEnd → PAST_DUE (entitlements RETAINED, grace clock
+ *  - period lapsed (paid), within graceEnd → PAST_DUE (entitlements RETAINED, grace clock
  *    materialised as periodEnd + 7 days).
  *  - PAST_DUE / GRACE_PERIOD past graceEnd → EXPIRED (entitlements → Free, data kept).
  *  - GRACE_PERIOD is entered only by openFailedRenewalGrace() after a recorded
- *    renewal failure; the clock only carries it forward to EXPIRED.
+ *    renewal failure; the clock only carries it forward to EXPIRED — and never
+ *    from TRIALING.
  */
 export function nextSubscriptionState(
   s: SubscriptionClockState,
@@ -368,6 +378,8 @@ export function nextSubscriptionState(
 
   // TRIALING | ACTIVE | PENDING
   if (now.getTime() < s.periodEnd.getTime()) return { status: s.status, graceEnd: s.graceEnd };
+  // The 14-day trial ends by the clock → automatic return to Free (see above).
+  if (s.status === 'TRIALING') return { status: 'FREE', graceEnd: null };
   if (s.cancelAtPeriodEnd) return { status: 'CANCELLED', graceEnd: s.graceEnd };
   const graceEnd = graceEndFrom(s.periodEnd, graceDays);
   return now.getTime() <= graceEnd.getTime()
@@ -379,12 +391,14 @@ export function nextSubscriptionState(
  * A renewal attempt FAILED (gateway `failed` / admin rejection) while the shop is
  * already overdue: open the explicit seven-day failed-renewal grace from the
  * failure time. The window never shortens an existing later graceEnd.
+ * NO-OP for TRIALING: the paid-renewal grace never extends a trial.
  */
 export function openFailedRenewalGrace(
   s: SubscriptionClockState,
   failedAt: Date,
   graceDays: number = GRACE_DAYS,
 ): SubscriptionClockResult {
+  if (s.status === 'TRIALING') return { status: s.status, graceEnd: s.graceEnd };
   const proposed = addDays(failedAt, graceDays);
   const graceEnd =
     s.graceEnd && s.graceEnd.getTime() > proposed.getTime() ? s.graceEnd : proposed;
