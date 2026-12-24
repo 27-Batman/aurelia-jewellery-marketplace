@@ -21,16 +21,53 @@
  *   file remains unexecuted and unmodified, and neither migration depends on
  *   the other. Both are review artifacts executed only on separate approval.
  *
- * TRANSACTION BOUNDARIES (correction 3 — explicit and consistent):
+ * TRANSACTION BOUNDARIES (explicit and consistent — THIS FILE OWNS ITS OWN
+ *   TRANSACTION; the client must not add a second one):
  *   Section 0  runs OUTSIDE any transaction (read-only, autocommit).
  *   Section A  opens the transaction:  BEGIN;
  *   Section A  guards + Section B DDL + Section C seed run INSIDE it.
  *   Section C  ends with an explicit  COMMIT;   <-- the v1 file was missing it
  *   Section D  post-flight verification runs OUTSIDE (read-only, autocommit).
- *   Section E  rollback is commented out and inert.
- *   Run with:  psql --single-transaction -v ON_ERROR_STOP=1 -f <this file>
- *   (Section 0/D are read-only so they are safe either way; if your client
- *    cannot mix, run A+B+C as one file and D separately.)
+ *   Section E  rollback is commented out and inert — never executed.
+ *
+ *   DO NOT pass --single-transaction to psql. That client flag would wrap this
+ *   file in a SECOND transaction around statements that already open their own
+ *   (psql reports "there is already a transaction in progress") and would issue
+ *   its own COMMIT at the end of the file — i.e. it would also commit before
+ *   Section D, which must stay outside the transaction. One owner, one COMMIT.
+ *
+ *   EXACT COMMANDS — three psql sessions, each with ON_ERROR_STOP=1.
+ *   ph3a-slice.awk (ships beside this file) cuts this artifact at its section
+ *   banners, so each slice is a complete, syntactically valid script. The
+ *   leading " * " on the lines below is this comment's decoration — delete it
+ *   when copy-pasting.
+ *
+ *     FILE=docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql
+ *     SLICE=docs/migrations/ph3a-slice.awk
+ *
+ *     # 1) PRE-FLIGHT — Section 0 only (read-only, autocommit, NO transaction)
+ *     awk -f "$SLICE" -v a="SECTION 0" -v b="SECTION A" "$FILE" | psql "$DATABASE_URL" -v ON_ERROR_STOP=1
+ *
+ *     # 2) MIGRATION — Sections A + B + C in ONE transaction (the file's own
+ *     #    BEGIN ... COMMIT). The guards run BEFORE any DDL; an error aborts
+ *     #    the open transaction and the server rolls it back on disconnect, so
+ *     #    A+B+C are all-or-nothing — a partially committed schema is not
+ *     #    possible, and a foreign/partial database is rejected by Section A.
+ *     awk -f "$SLICE" -v a="SECTION A" -v b="SECTION D" "$FILE" | psql "$DATABASE_URL" -v ON_ERROR_STOP=1
+ *
+ *     # 3) POST-FLIGHT — Section D only (read-only; re-running it is safe)
+ *     awk -f "$SLICE" -v a="SECTION D" -v b="SECTION E" "$FILE" | psql "$DATABASE_URL" -v ON_ERROR_STOP=1
+ *
+ *   The same three phases run in ONE session (Section 0 still executes before
+ *   BEGIN and Section D after COMMIT, so both remain outside the transaction):
+ *     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$FILE"
+ *
+ *   Reading the results: command 1 must print 0 tables / 0 enums; command 2
+ *   exiting non-zero means NOTHING was committed; command 3 must print 'ok'
+ *   on every always-on row and exit 0. Its first-install rows print
+ *   'SKIP (run Sections A-D in one session)' in this split flow
+ *   (ph3a_state is session-scoped) — run the one-session variant to have
+ *   them asserted: 'ok' on a fresh database, 'ok (re-run: …)' when re-run.
  *
  * WHAT IT DOES
  *   Section 0  Pre-flight: read-only inventory of the current database.
@@ -181,14 +218,45 @@
  *      megabyte (1 MB = 1,048,576 bytes) and GB = 1024 MB, matching every
  *      upload cap. APPROVED VALUES UNCHANGED (500 / 5120 / 20480).
  *
+ * CHANGELOG — v3 corrections (final engineering pass, 2026-12-24):
+ *   6. [Operator instructions — no schema change] The header recommended
+ *      `psql --single-transaction` while this file opens BEGIN and executes
+ *      COMMIT itself: a conflicting, nested transaction wrapper that would
+ *      also issue its own COMMIT at the end of the file — i.e. it would commit
+ *      before Section D, which must run outside the transaction. The flag is
+ *      gone: this file owns its single transaction, ON_ERROR_STOP=1 stays on
+ *      every command, and the exact pre-flight / migration / post-flight
+ *      commands are now spelled out (ph3a-slice.awk ships beside this file).
+ *      An error still aborts Sections A-C as one unit; rollback stays
+ *      commented and inert.
+ *   7. [Trial expiry vs a pending payment — application layer, docs and tests;
+ *      NO schema change] docs/SUBSCRIPTION_LIFECYCLE.md claimed
+ *      TRIALING -> PENDING when a payment is submitted during a trial. The
+ *      service deliberately never does this, and doing it would be WRONG: a
+ *      lapsed trial sitting in PENDING falls into the paid-renewal grace window
+ *      (PAST_DUE with graceEnd = trialEnd + 7 days) and would hand out seven
+ *      extra days of Professional entitlements. The rule is now explicit in the
+ *      service (a trial is never moved to PENDING — the PENDING payment row IS
+ *      the record; the lifecycle clock is applied before any status decision),
+ *      stated in the lifecycle doc, and covered by tests.
+ *
  * SOURCE OF TRUTH: prisma/schema.prisma (validated). This file was written
  *   FROM the schema, not the reverse; checks-subscriptions.ts asserts the two
  *   agree on column counts per table and on the approved matrix.
  *
- * PROCEDURE (operator, after approval):
- *   1. Run Section 0 and confirm the FRESH profile (0 tables / 0 enums).
- *   2. Run Sections A + B + C in ONE transaction (BEGIN ... COMMIT above).
- *   3. Run Section D and confirm every check returns 'ok'.
+ * PROCEDURE (operator, after approval) — the exact psql commands are the
+ *   three in TRANSACTION BOUNDARIES above (pre-flight / migration /
+ *   post-flight); ON_ERROR_STOP=1 on every one of them:
+ *   0. Back up the database first (pg_dump) — Section E has no undo.
+ *   1. Run command 1 (pre-flight, Section 0) and confirm the FRESH profile:
+ *      "Plan tables present" = 0, "Enum types present" = 0.
+ *   2. Run command 2 (Sections A + B + C in ONE transaction, BEGIN ... COMMIT).
+ *      A non-zero exit means nothing was committed — fix and re-run.
+ *   3. Run command 3 (post-flight, Section D) and confirm every always-on
+ *      check returns 'ok' with exit code 0; first-install rows print
+ *      'SKIP (run Sections A-D in one session)' in this split flow. For the
+ *      full seed assertion run the one-session variant once below: 'ok' on a
+ *      fresh database, 'ok (re-run: …)' when re-run.
  *   4. Run `npm run db:generate` ONLY if the Prisma client needs regenerating
  *      (never `prisma migrate`, never `prisma db push`).
  *   5. RESTART the Next server: the subscription capability probe is memoized

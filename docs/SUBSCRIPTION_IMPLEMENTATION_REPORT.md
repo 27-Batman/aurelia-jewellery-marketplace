@@ -102,13 +102,14 @@ database itself is untouched: read-only `information_schema` probe confirms
    already-applied database) → Section E
    commented rollback. **Review-only — never executed;** the Phase 3 SEO
    artifact (v3) is untouched and independent.
-9. **Tests** — `scripts/checks-subscriptions.ts`: **134/134 green** (registry,
+9. **Tests** — `scripts/checks-subscriptions.ts`: **142/142 green** (registry,
    approved matrix + prices, resolution, limits, the nine-state machine
    incl. every transition, HMAC, zod + source scans for transaction
    boundaries, exact guards, FK validation, DB CHECKs, route guards, gates,
    artifact hygiene, no provider hardcoding, no secrets, no data deletion, no
    annual billing, round-3 guard/unit findings, round-4 trial/post-flight/D20
-   findings). `scripts/checks-subscriptions-live.ts`: **30 behavioural
+   findings, final-pass trial×payment rule + operator-instruction checks).
+   `scripts/checks-subscriptions-live.ts`: **30 behavioural
    scenarios, currently all PENDING** (gated on the migration; pre-migration
    it reports PENDING and exits 0 — it never applies anything). Both wired
    into `package.json`.
@@ -144,7 +145,7 @@ tenant-isolation code, shop-creation paths, existing business rules.
 | `npm run checks:phase0` | ✅ 19/19 |
 | `npm run checks:phase2` | ✅ 99/99 |
 | `npm run checks:phase3` | ✅ 108/108 |
-| `npm run checks:subscriptions` | ✅ 134/134 |
+| `npm run checks:subscriptions` | ✅ 142/142 |
 | `npm run checks:subscriptions:live` | ⏳ 30 PENDING (gated on migration approval) |
 | `npm run db:verify` | ✅ baseline (see §6 note) |
 | `npm run build` | ✅ compiled, all 5 new routes present |
@@ -202,7 +203,7 @@ Super Admin bypass.
 ## 7. How to run
 
 ```bash
-npm run checks:subscriptions        # 134 pure unit + source checks (green now)
+npm run checks:subscriptions        # 142 pure unit + source checks (green now)
 npm run checks:subscriptions:live   # behavioural suite — PENDING until the
                                     # artifact is applied and approved
 npm run build && npm run start -p 3100
@@ -258,7 +259,8 @@ Every item from your review, and where it landed:
    `pg_get_constraintdef` + `convalidated` comparison.
 8. **Everything updated together** — schema + artifact + registry + state
    machine + unit checks (93 → **121** in v2 → **124** in v3 → **134** after
-   the round-4 corrections, asserting the
+   the round-4 corrections → **142** after the final engineering pass,
+   asserting the
    exact matrix and all nine-state transitions) + live scenarios (29 →
    **30**, incl. suspend/unsuspend write blocking) + both docs + this change
    log.
@@ -383,3 +385,70 @@ separate session → the 11 gated rows `SKIP`, always-on rows still checked.
 Executing Section D end-to-end also caught and fixed unquoted camelCase
 column references (`priceMonthly`, `sortOrder`, `planId`, `shopId`) in the
 D-rows that PostgreSQL rejects at plan time.
+
+### Final engineering closeout pass (2026-12-24) — still Version 3, still not executed
+
+Four corrections, no schema change, no new version number, no approved value
+touched:
+
+1. **Trial expiry × pending payment — now an explicit, tested rule (code +
+   docs + tests).** The lifecycle doc claimed `TRIALING → PENDING` on payment
+   submission; the service deliberately never did that, and doing it would be
+   **wrong**: a lapsed trial sitting in `PENDING` falls into the paid-renewal
+   grace window (`PAST_DUE`, `graceEnd = trialEnd + 7d`) and would hand out
+   seven extra days of Professional entitlements — violating "exactly 14 days"
+   and "never paid-renewal grace". The rule is now deterministic and
+   implemented:
+   - `submitManualPayment()` applies the lifecycle clock **first** (so a
+     trial that already expired resolves to `FREE` + Free plan before any
+     decision) and then refuses to write `PENDING` over a `TRIALING` row — the
+     pending `SubscriptionPayment` row IS the record; the Subscription status
+     never moves.
+   - `getEffectiveSubscription()` shares the extracted
+     `applyLifecycleClock()` helper (guarded `where: { id, status }` write, one
+     `system` event) and **re-reads the row whenever it loses the write race**,
+     so a read racing a payment never reports a status or plan the database no
+     longer has.
+   - New pure helper `paidPeriodFor(previousEnd, now, coversMonths)` computes
+     the EXACT period a payment buys (`[currentEnd, +30d]` while a period or
+     trial is still live; `[now, +30d]` otherwise) and now feeds the
+     `SubscriptionPayment.periodStart/periodEnd` snapshot — the snapshot is
+     the period the money covered, not the shop's whole billing history.
+   - `docs/SUBSCRIPTION_LIFECYCLE.md` corrected (mermaid `TRIALING --> TRIALING:
+     payment submitted`, §5.1 five-case rule) and the artifact's changelog
+     records it (item 7).
+   - **6 new checks** (`trial×payment 1–5` + a doc-consistency check) assert
+     all five scenarios: verify before expiry, pending at expiry, verify after
+     expiry, reject after expiry, duplicate verification + concurrent
+     expiry/payment.
+2. **Operator instructions (§3) — conflicting `--single-transaction` advice
+   removed.** The artifact owns its own `BEGIN;` (Section A) and `COMMIT;`
+   (end of Section C); wrapping it in psql's `--single-transaction` would add a
+   second transaction, report "already a transaction in progress", and issue
+   its own COMMIT **before** Section D — which must stay outside the
+   transaction. The header now states the ownership explicitly and gives the
+   **exact three commands** (pre-flight / migration / post-flight), each
+   `psql -v ON_ERROR_STOP=1`, using `docs/migrations/ph3a-slice.awk` (ships
+   beside the artifact) to slice Sections 0, A–C and D at their banners; a
+   one-session variant is documented too. An error still aborts Sections A–C as
+   one unit (server rolls back on abort), so a partially committed schema is
+   impossible; rollback stays commented and inert. **2 new checks** assert the
+   command set (4 commands, all with `ON_ERROR_STOP=1`, none with
+   `--single-transaction`, never slicing Section E).
+3. **Check harness hardened.** The new header *quotes* section names
+   (`-v b="SECTION E"`), which would have hijacked raw `indexOf('SECTION E')`
+   slicing in three existing checks — they now anchor on real banners
+   (`\n * SECTION X `), keeping their original meaning.
+4. **No approved value moved:** matrix, prices (0 / 1,499 / 3,499 NPR), 19 × 3
+   = 57 rows, quotas, limits and all nine states unchanged; Phase 3 SEO
+   artifact untouched; tenant-isolation findings R1–R14 remain disclosed, not
+   resolved.
+
+**Tests:** unit suite **142/142** (the 8 new checks above); live suite **30/30
+PENDING** (gated on migration approval, unchanged); `tsc` clean; `db:validate`
+🚀; `checks:phase0/2/3` exit 0; `build` green; `db-unchanged-probe` reports
+`unchanged: true`. The three-command pre-flight/migration/post-flight flow was
+exercised on an ephemeral scratch PostgreSQL 17 cluster (fresh apply → all rows
+`ok`, APPLIED re-run → exit 0, negative guard → rejected, split-session
+post-flight → gated rows `SKIP`); **the project database was never touched and
+no migration was executed against it.**

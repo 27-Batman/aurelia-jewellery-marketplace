@@ -93,7 +93,7 @@ stateDiagram-v2
     FREE --> TRIALING: start trial (one-time per shop)
     FREE --> PENDING: payment submitted
     FREE --> ACTIVE: admin assign / payment verified
-    TRIALING --> PENDING: payment submitted
+    TRIALING --> TRIALING: payment submitted (status unchanged — §5)
     TRIALING --> ACTIVE: payment verified before period end
     TRIALING --> FREE: periodEnd lapsed (trial ends → Free, no grace)
     ACTIVE --> PENDING: payment submitted (re-purchase after lapse)
@@ -125,7 +125,9 @@ stateDiagram-v2
 - **PENDING** = a payment is awaiting review. Entitlements and `planId` do not
   move until the payment is VERIFIED. Submitting a payment moves a non-live
   shop (first purchase, or re-purchase after lapse) to PENDING; a renewal of an
-  in-period plan leaves the status alone so entitlements never flicker.
+  in-period plan leaves the status alone so entitlements never flicker. A shop
+  inside a trial is the one deliberate exception — a trial is **never** moved to
+  PENDING (§5), so a payment can never turn a lapsed trial into a grace window.
 - **TRIALING** = the one-time 14-day Professional trial, **one per SHOP** (an
   owner with two shops may trial each once — the trial path row-locks the
   `Shop` row and has no owner-wide query). When `periodEnd` lapses the clock
@@ -171,7 +173,8 @@ There is no code path that activates from a browser callback.
 1. Vendor picks a plan and submits a reference (`submit_payment`) with an
    optional idempotency key — amount must equal the plan price exactly (422).
    A non-live shop (first purchase / re-purchase after lapse) moves to
-   `PENDING`; the entitlements and `planId` stay put until verification.
+   `PENDING`; the entitlements and `planId` stay put until verification. A shop
+   inside a live trial is **left `TRIALING`** — see the rule below.
 2. Row lands `PENDING`; Super Admin reviews it under
    *Subscriptions & Payments* → **Verify & activate** (extends `periodEnd` by
    30 days from the current end if still future, otherwise from now) or
@@ -187,6 +190,44 @@ There is no code path that activates from a browser callback.
 4. DB-level CHECK constraints back this up in the artifact (not expressible
    in Prisma): non-negative `amount`, `coversMonths` in 1..12,
    `periodStart <= periodEnd`.
+
+### Trial expiry with a payment pending — the deterministic rule
+
+A trial grants Professional entitlements for **exactly 14 days**, and money
+never moves that clock in either direction. This is the implemented rule
+(`src/lib/subscription.ts` + `paidPeriodFor()` in `src/lib/entitlements.ts`),
+covering the five cases in order:
+
+1. **Payment submitted during a live trial → status unchanged.** The row stays
+   `TRIALING` with its original `periodEnd` (trial start + 14 days); the
+   payment exists only as a `SubscriptionPayment` row in `PENDING`. There is
+   deliberately **no `TRIALING → PENDING` transition**: a lapsed trial sitting
+   in `PENDING` would fall into the paid-renewal grace window (`PAST_DUE`,
+   `graceEnd = periodEnd + 7 days`) and hand out seven extra days of
+   Professional entitlements. `submitManualPayment()` applies the lifecycle
+   clock *first* — so a trial that has already expired resolves to `FREE`
+   before anything is decided — and then refuses to write `PENDING` over a
+   `TRIALING` row.
+2. **Still pending when the trial expires** → the clock moves the row straight
+   to `FREE` (Free plan, `periodEnd = NULL`, `graceEnd = NULL`) exactly as it
+   would with no payment at all. The payment row stays `PENDING` for review: it
+   grants nothing and extends nothing.
+3. **Verified before the trial expires** → `ACTIVE`, and the paid period starts
+   where the trial ends: `[trialEnd, trialEnd + 30 days]`. The trial's 14 days
+   are neither shortened nor extended.
+4. **Verified after the trial expired** → the row is already `FREE` with
+   `periodEnd = NULL`, so the paid period starts at verification time:
+   `[now, now + 30 days]`. Money is never applied retroactively.
+5. **Rejected** → nothing moves: the grace helper no-ops on `TRIALING` and on
+   a Free plan, and the `PENDING` restore only fires when the subscription
+   status is really `PENDING`. Payment history and every audit event are kept.
+
+**Concurrency:** every lifecycle write is guarded by `where: { id, status }`
+(exactly one writer, one `system` event) and the payment row is locked
+`FOR UPDATE`, so duplicate verification is idempotent (`already: true`). A
+caller that loses the race re-reads the row instead of reporting its stale
+snapshot, so a read racing a payment never answers with a status — or a plan —
+the database no longer has.
 
 ### Automatic (gateway → server webhook)
 `POST /api/webhooks/payments` — server-to-server only:
@@ -268,13 +309,15 @@ admin: platform) — the UI never decides access.
 
 ## 10. Testing strategy
 
-- **Now (green):** `npm run checks:subscriptions` — 134 pure unit checks
+- **Now (green):** `npm run checks:subscriptions` — 142 pure unit checks
   (registry, the approved plan matrix + prices, resolution, limits, the
-  nine-state lifecycle machine incl. the trial→FREE path, HMAC verification,
+  nine-state lifecycle machine incl. the trial→FREE path, the
+  trial-expiry × pending-payment rule (all five scenarios), HMAC verification,
   zod schemas) + source
   scans (schema ↔ artifact column counts, transaction boundaries, exact
   guards, FK validation, DB CHECKs, route guards, gates, review-only
-  artifacts, two-tier post-flight + D20 independence, no provider
+  artifacts, two-tier post-flight + D20 independence, operator
+  instructions / section slicing, no provider
   hardcoding, no secret values, no data deletion, no
   annual billing, dashboard wiring).
 - **Gated (pending approval):** `npm run checks:subscriptions:live` — 30

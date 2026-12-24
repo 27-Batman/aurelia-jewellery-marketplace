@@ -427,6 +427,34 @@ export const isTerminalStatus = (status: SubscriptionStatusName): boolean =>
 export const trialEnd = (start: Date): Date => addDays(start, TRIAL_DAYS);
 export const periodEndFrom = (from: Date, days: number = PAID_PERIOD_DAYS): Date => addDays(from, days);
 
+/**
+ * The EXACT billing period a verified payment buys — the pure half of the
+ * trial-expiry / payment-pending rule (docs/SUBSCRIPTION_LIFECYCLE.md §5.1).
+ *
+ *  - `previousEnd` in the future (a live paid period, or a trial that has not
+ *    expired yet) → the paid period starts where the current one ends: paying
+ *    on day 3 of a 14-day trial buys [trialEnd, trialEnd + 30d], so the trial's
+ *    14 Professional days are neither shortened nor extended.
+ *  - `previousEnd` null or in the past (first purchase, a lapsed trial that has
+ *    already returned to Free, an expired/cancelled period) → it starts NOW:
+ *    money verified after expiry never retroactively covers time that was Free.
+ *  - `coversMonths` × 30 days from that start (annual billing is deferred, so
+ *    this is always 1 in the UI/API; the schema allows 1..12).
+ *
+ * Pure and total — used by `applyPaymentActivation` for BOTH the Subscription
+ * period end and the `SubscriptionPayment.periodStart`/`periodEnd` snapshot, so
+ * the snapshot is the period the payment actually covered rather than the
+ * shop's whole billing history.
+ */
+export function paidPeriodFor(
+  previousEnd: Date | null,
+  now: Date,
+  coversMonths: number = 1,
+): { start: Date; end: Date } {
+  const start = previousEnd && previousEnd.getTime() > now.getTime() ? previousEnd : now;
+  return { start, end: periodEndFrom(start, coversMonths * PAID_PERIOD_DAYS) };
+}
+
 // ---------------------------------------------------------------- role gate helper
 
 /**

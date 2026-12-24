@@ -41,6 +41,7 @@ import {
   isSuspended,
   nextSubscriptionState,
   openFailedRenewalGrace,
+  paidPeriodFor,
   periodEndFrom,
   resolveEntitlements,
   trialEnd,
@@ -156,6 +157,72 @@ const unavailable = (shopId: string): EffectiveSubscription => ({
 
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
+// ---------------------------------------------------------------- lifecycle clock
+
+/** Row shape the lifecycle clock needs (the slim payment reads satisfy it too). */
+type ClockRow = {
+  id: string;
+  shopId: string;
+  status: SubscriptionStatusName;
+  periodEnd: Date | null;
+  graceEnd: Date | null;
+  cancelAtPeriodEnd: boolean;
+  plan: { priceMonthly: number };
+};
+
+type ClockOutcome = 'unchanged' | 'applied' | 'lost';
+
+/**
+ * Persist the lifecycle clock for ONE Subscription row inside `tx`.
+ *
+ * The write is guarded by `status` (`where: { id, status }`), so a given
+ * transition — and its single `system` audit event — is applied by exactly one
+ * concurrent caller. Returning to FREE (a lapsed trial, an expired period) also
+ * returns the row to the Free PLAN: free planId, `periodEnd` NULL (permanent),
+ * no grace — the same shape `assignPlan`'s Free path writes, and the reason a
+ * lapsed trial can never inherit a grace window from a pending payment.
+ *
+ * Returns:
+ *  - `'unchanged'` — nothing was due; the caller's snapshot is still valid.
+ *  - `'applied'`   — THIS caller wrote the transition; the snapshot's status,
+ *                    graceEnd and planId are now stale → re-read before reporting.
+ *  - `'lost'`      — a concurrent writer (payment verification, admin action,
+ *                    another reader) got there first → re-read before reporting.
+ *                    We never overwrite a state someone else just wrote.
+ */
+async function applyLifecycleClock(
+  tx: Prisma.TransactionClient,
+  row: ClockRow,
+  now: Date,
+): Promise<ClockOutcome> {
+  const next = nextSubscriptionState(row, now, GRACE_DAYS);
+  const graceChanged = (next.graceEnd?.getTime() ?? null) !== (row.graceEnd?.getTime() ?? null);
+  if (next.status === row.status && !graceChanged) return 'unchanged';
+
+  const toFree = next.status === 'FREE' && row.status !== 'FREE' && row.plan.priceMonthly > 0;
+  const freePlan = toFree ? await tx.plan.findUnique({ where: { code: FREE_PLAN_CODE }, select: { id: true } }) : null;
+  const u = await tx.subscription.updateMany({
+    where: { id: row.id, status: row.status },
+    data: {
+      status: next.status,
+      graceEnd: next.graceEnd,
+      ...(freePlan ? { planId: freePlan.id, periodEnd: null, cancelAtPeriodEnd: false } : {}),
+    },
+  });
+  if (u.count !== 1) return 'lost'; // a concurrent writer won
+  if (next.status !== row.status) {
+    await tx.subscriptionEvent.create({
+      data: {
+        shopId: row.shopId,
+        type: next.status.toLowerCase(), // past_due | grace_period | expired | cancelled | ...
+        actor: 'system',
+        detail: { from: row.status, to: next.status },
+      },
+    });
+  }
+  return 'applied';
+}
+
 /**
  * Effective subscription for a shop, transitioned to "now" truthfully (lazy
  * expiry — no cron needed: the first read after periodEnd/graceEnd moves the row
@@ -169,7 +236,7 @@ export async function getEffectiveSubscription(
   if (!flags.tables) return unavailable(shopId);
 
   const now = new Date();
-  const [row, overrides] = await Promise.all([
+  let [row, overrides] = await Promise.all([
     db.subscription.findUnique({
       where: { shopId },
       include: { plan: { include: { features: true } } },
@@ -182,38 +249,28 @@ export async function getEffectiveSubscription(
   let status: SubscriptionStatusName = 'FREE';
   let graceEnd: Date | null = null;
   if (row) {
-    const next = nextSubscriptionState(row, now, GRACE_DAYS);
-    const graceChanged = (next.graceEnd?.getTime() ?? null) !== (row.graceEnd?.getTime() ?? null);
-    if (next.status !== row.status || graceChanged) {
-      // Guarded transition: only one concurrent reader applies it (and logs) it.
-      await db.$transaction(async (tx) => {
-        // Returning to FREE (e.g. a lapsed trial) also returns the row to the
-        // Free PLAN — same shape assignPlan's Free path writes: free planId,
-        // periodEnd NULL (permanent), no grace, no pending renewal.
-        const toFree = next.status === 'FREE' && row.status !== 'FREE' && row.plan.priceMonthly > 0;
-        const freePlan = toFree ? await tx.plan.findUnique({ where: { code: FREE_PLAN_CODE }, select: { id: true } }) : null;
-        const u = await tx.subscription.updateMany({
-          where: { id: row.id, status: row.status },
-          data: {
-            status: next.status,
-            graceEnd: next.graceEnd,
-            ...(freePlan ? { planId: freePlan.id, periodEnd: null, cancelAtPeriodEnd: false } : {}),
-          },
-        });
-        if (u.count === 1 && next.status !== row.status) {
-          await tx.subscriptionEvent.create({
-            data: {
-              shopId,
-              type: next.status.toLowerCase(), // past_due | grace_period | expired | cancelled | ...
-              actor: 'system',
-              detail: { from: row.status, to: next.status },
-            },
-          });
-        }
-      });
+    const snapshot = row;
+    const next = nextSubscriptionState(snapshot, now, GRACE_DAYS);
+    const graceChanged = (next.graceEnd?.getTime() ?? null) !== (snapshot.graceEnd?.getTime() ?? null);
+    if (next.status !== snapshot.status || graceChanged) {
+      // Persist the transition, then read the row back: this response must
+      // report the state that ACTUALLY exists. A payment verified or an admin
+      // action landing between our snapshot and our write is never answered
+      // with a status (or plan) the database no longer has — that is what
+      // keeps "concurrent expiry vs payment" consistent.
+      const outcome = await db.$transaction((tx) => applyLifecycleClock(tx, snapshot, now));
+      if (outcome !== 'unchanged') {
+        row = (await db.subscription.findUnique({
+          where: { shopId },
+          include: { plan: { include: { features: true } } },
+        })) as SubRow | null;
+      }
     }
-    status = next.status;
-    graceEnd = next.graceEnd;
+    if (row) {
+      const s = nextSubscriptionState(row, now, GRACE_DAYS);
+      status = s.status;
+      graceEnd = s.graceEnd;
+    }
   }
 
   const expired = isFallbackStatus(status);
@@ -580,23 +637,51 @@ export async function submitManualPayment(
     // record there, and entitlements must not flicker. PENDING never changes
     // entitlements — planId stays where it is until the payment is VERIFIED.
     await db.$transaction(async (tx) => {
-      const sub = await tx.subscription.findUnique({
+      const found = await tx.subscription.findUnique({
         where: { shopId },
         include: { plan: { select: { priceMonthly: true } } },
       });
-      if (!sub) {
+      if (!found) {
         const freePlan = await tx.plan.findUnique({ where: { code: FREE_PLAN_CODE } });
         if (freePlan) {
           await tx.subscription.create({ data: { shopId, planId: freePlan.id, status: 'PENDING', trialUsed: false } });
         }
         return;
       }
+
+      const now = new Date();
+      // 1) Make the lifecycle clock TRUE first. A trial (or paid period) whose
+      //    periodEnd has already passed resolves to its real state here — a
+      //    lapsed trial becomes FREE + Free plan before we decide anything — so
+      //    the PENDING rule below is evaluated against the state that EXISTS,
+      //    never against a stale TRIALING snapshot that no read has caught up
+      //    with yet. This is the deterministic trial-expiry rule (§5.1).
+      const outcome = await applyLifecycleClock(tx, found, now);
+      const sub =
+        outcome === 'unchanged'
+          ? found
+          : ((await tx.subscription.findUnique({
+              where: { shopId },
+              include: { plan: { select: { priceMonthly: true } } },
+            })) as typeof found);
+      if (!sub) return;
+
       const live =
         sub.plan.priceMonthly > 0 &&
         sub.periodEnd !== null &&
-        sub.periodEnd.getTime() > Date.now() &&
+        sub.periodEnd.getTime() > now.getTime() &&
         (sub.status === 'ACTIVE' || sub.status === 'TRIALING');
       if (live) return;
+
+      // 2) DETERMINISTIC TRIAL RULE: a trial NEVER becomes PENDING — the
+      //    PENDING SubscriptionPayment row above IS the record of the payment.
+      //    (Had a live trial been moved to PENDING, its lapsed periodEnd would
+      //    fall into the paid-renewal grace window and hand out 7 extra days of
+      //    Professional entitlements; the clock would also have had to guess.)
+      //    A trial that already expired is FREE by step 1 and takes the normal
+      //    "re-purchase after lapse" path below.
+      if (sub.status === 'TRIALING') return;
+
       await tx.subscription.updateMany({
         where: { id: sub.id, status: { in: ['FREE', 'PAST_DUE', 'GRACE_PERIOD', 'EXPIRED', 'CANCELLED'] } },
         data: { status: 'PENDING' },
@@ -629,9 +714,15 @@ export async function applyPaymentActivation(
 ): Promise<void> {
   const now = new Date();
   const row = await tx.subscription.findUnique({ where: { shopId: payment.shopId } });
-  const base = row?.periodEnd && row.periodEnd.getTime() > now.getTime() ? row.periodEnd : now;
+  // The EXACT period this money buys (pure rule, entitlements.paidPeriodFor):
+  // from the current period end when that is still in the future (a renewal, or
+  // a trial that has not expired yet → paying on day 3 buys [trialEnd, +30d]),
+  // otherwise from now (first purchase, or verification AFTER a trial expired →
+  // never retroactive). The Subscription row keeps its own periodStart (the
+  // start of the current assignment/tenure) and takes this period's end.
+  const paid = paidPeriodFor(row?.periodEnd ?? null, now, payment.coversMonths);
   const periodStart = row?.periodStart ?? now;
-  const periodEnd = periodEndFrom(base, payment.coversMonths * PAID_PERIOD_DAYS);
+  const periodEnd = paid.end;
   const data = {
     planId: payment.planId,
     status: 'ACTIVE' as const,
@@ -648,7 +739,10 @@ export async function applyPaymentActivation(
   }
 
   // The payment now records WHO it belongs to and the exact billing period it
-  // bought — history survives later plan changes and renewals.
+  // bought — history survives later plan changes and renewals. `paid.start` is
+  // the period start, NOT the shop's whole billing history: a payment verified
+  // after a lapsed trial covers [now, +30d], one verified before it covers
+  // [trialEnd, trialEnd + 30d].
   await tx.subscriptionPayment.update({
     where: { id: payment.id },
     data: {
@@ -656,8 +750,8 @@ export async function applyPaymentActivation(
       verifiedBy: opts.verifiedBy,
       verifiedAt: now,
       subscriptionId: subscriptionId ?? null,
-      periodStart,
-      periodEnd,
+      periodStart: paid.start,
+      periodEnd: paid.end,
     },
   });
   await logEvent(tx, payment.shopId, 'payment_verified', opts.actor, {

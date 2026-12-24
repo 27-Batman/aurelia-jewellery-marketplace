@@ -31,6 +31,7 @@ import {
   isSuspended,
   nextSubscriptionState,
   openFailedRenewalGrace,
+  paidPeriodFor,
   periodEndFrom,
   resolveEntitlements,
   trialEnd,
@@ -305,6 +306,75 @@ function main() {
     periodEndFrom(D0).getTime() === days(30).getTime() &&
     periodEndFrom(D0, 60).getTime() === days(60).getTime());
 
+  // ------------------------------------- trial expiry × pending payment (final pass)
+  // Deterministic rule (docs/SUBSCRIPTION_LIFECYCLE.md §5): money never moves
+  // the 14-day trial clock. A payment submitted during a trial does NOT change
+  // the Subscription status — the PENDING SubscriptionPayment row is the record.
+  const subSrc = read('src/lib/subscription.ts');
+  const lifeDoc = read('docs/SUBSCRIPTION_LIFECYCLE.md');
+  const lapsedTrial = st({ status: 'TRIALING', periodEnd: days(14) });
+
+  // (1) payment submitted during the trial, VERIFIED before it expires
+  check('trial×payment 1: verified BEFORE expiry buys [trialEnd, +30d]; the trial keeps running to day 14 and submission never flips its status (1)',
+    (() => { const p = paidPeriodFor(days(14), days(3)); // verified on day 3
+      return p.start.getTime() === days(14).getTime() && p.end.getTime() === days(44).getTime(); })() &&
+    nextSubscriptionState(lapsedTrial, days(13)).status === 'TRIALING' &&
+    subSrc.includes('sub.periodEnd.getTime() > now.getTime()') &&
+    subSrc.includes("(sub.status === 'ACTIVE' || sub.status === 'TRIALING')") &&
+    subSrc.includes('if (live) return;'));
+
+  // (2) payment submitted during the trial, STILL PENDING when it expires
+  check('trial×payment 2: still pending at expiry → FREE with graceEnd NULL; TRIALING is never written to PENDING (2)',
+    (() => { const at = nextSubscriptionState(lapsedTrial, days(15));
+      const far = nextSubscriptionState(lapsedTrial, days(999));
+      return at.status === 'FREE' && at.graceEnd === null &&
+             far.status === 'FREE' && far.graceEnd === null; })() &&
+    subSrc.includes("if (sub.status === 'TRIALING') return;") && // explicit refusal
+    subSrc.includes("status: { in: ['FREE', 'PAST_DUE', 'GRACE_PERIOD', 'EXPIRED', 'CANCELLED'] }") &&
+    !/status: \{ in: \[[^\]]*TRIALING/.test(subSrc) && // no PENDING write may ever include TRIALING
+    // the Free plan it returns to has periodEnd NULL, so a PENDING payment
+    // recorded afterwards can never derive a grace window from a lapsed period
+    subSrc.includes('planId: freePlan.id, periodEnd: null, cancelAtPeriodEnd: false') &&
+    nextSubscriptionState({ status: 'PENDING', periodEnd: null, graceEnd: null, cancelAtPeriodEnd: false },
+      days(999)).status === 'PENDING');
+
+  // (3) payment VERIFIED after the trial expired
+  check('trial×payment 3: verified AFTER expiry starts a fresh period at verification time, and the snapshot is that exact period (3)',
+    (() => { const p = paidPeriodFor(null, days(20)); // row already back on Free (periodEnd NULL)
+      return p.start.getTime() === days(20).getTime() && p.end.getTime() === days(50).getTime(); })() &&
+    subSrc.includes('paidPeriodFor(row?.periodEnd ?? null, now, payment.coversMonths)') &&
+    subSrc.includes('periodStart: paid.start') && subSrc.includes('periodEnd: paid.end') &&
+    // verification gates on PAYMENT state only — never on the trial
+    subSrc.includes("if (payment.status === 'VERIFIED') return { already: true };"));
+
+  // (4) payment REJECTED after the trial expired
+  check('trial×payment 4: rejection after expiry moves nothing — no grace, no stuck PENDING, history and audit kept (4)',
+    subSrc.includes('const graceOpened = await openGraceForFailedRenewal(tx, payment.shopId, new Date());') &&
+    subSrc.includes("if (!graceOpened && sub && sub.status === 'PENDING')") &&
+    subSrc.includes("sub.plan.priceMonthly === 0) return false") &&
+    subSrc.includes("sub.status === 'TRIALING') return false") &&
+    subSrc.includes("data: { status: 'REJECTED', rejectedAt: new Date(), verifiedBy: adminId }") &&
+    subSrc.includes("'payment_rejected'") &&
+    !/payment\.(delete|deleteMany)/.test(subSrc));
+
+  // (5) duplicate verification + concurrent expiry/payment
+  check('trial×payment 5: duplicate verification is idempotent and a lost expiry race re-reads instead of answering stale (5)',
+    subSrc.includes('SELECT id FROM "SubscriptionPayment" WHERE id = ${paymentId} FOR UPDATE') &&
+    subSrc.includes("if (payment.status === 'VERIFIED') return { already: true };") &&
+    subSrc.includes("if (payment.status === 'REJECTED') return { already: true };") &&
+    subSrc.includes("if (u.count !== 1) return 'lost';") &&
+    subSrc.includes('const outcome = await db.$transaction((tx) => applyLifecycleClock(tx, snapshot, now));') &&
+    subSrc.includes("if (outcome !== 'unchanged')") &&
+    subSrc.includes('row = (await db.subscription.findUnique({'));
+
+  // documentation must match the implementation
+  check('trial×payment: lifecycle doc states the implemented rule and no longer claims TRIALING → PENDING (docs)',
+    !lifeDoc.includes('TRIALING --> PENDING') &&
+    lifeDoc.includes('TRIALING --> TRIALING: payment submitted') &&
+    lifeDoc.includes('no `TRIALING → PENDING` transition') &&
+    /applies the lifecycle\s+clock \*first\*/.test(lifeDoc) &&
+    lifeDoc.includes('never moves that clock in either direction'));
+
   // ------------------------------------------------------------ webhook (pure)
   const secret = 'test-secret-value-0123456789';
   const body = JSON.stringify({ event_id: 'evt_12345678', shop_id: 's1', plan_code: 'growth', amount: 1499, currency: 'NPR', provider: 'gateway-x', status: 'succeeded' });
@@ -394,12 +464,16 @@ function main() {
     modelBlock('Subscription').includes('payments SubscriptionPayment[]'));
 
   const artifact = read('docs/migrations/PHASE_3A_SUBSCRIPTION_MIGRATION_REVIEW.sql');
+  // Banner-anchored section positions. The operator-instruction block QUOTES
+  // section names (`-v b="SECTION E"`), so a raw indexOf would match the header
+  // mention first; ` * SECTION X ` only matches a real section banner.
+  const bannerAt = (sec: string): number => artifact.indexOf(`\n * SECTION ${sec} `);
   check('artifact: marked review-only / not executed / separate approval',
     artifact.includes('NOT EXECUTED') && artifact.includes('SEPARATE') && artifact.includes('Review is NOT approval to execute'));
   check('artifact: transaction boundaries explicit — BEGIN in Section A, COMMIT right after the seed',
     artifact.includes('BEGIN;') && artifact.includes('COMMIT;') &&
-    artifact.indexOf('BEGIN;') < artifact.indexOf('COMMIT;') &&
-    artifact.indexOf('COMMIT;') < artifact.indexOf('SECTION D') &&
+    artifact.indexOf('BEGIN;', bannerAt('A')) < artifact.indexOf('COMMIT;', bannerAt('A')) &&
+    artifact.indexOf('COMMIT;', bannerAt('A')) < bannerAt('D') &&
     artifact.includes('transaction opened in Section A ends here'));
   check('artifact: guards compare exact column names/types/nullability/precision/defaults',
     artifact.includes('ph3a_cols') && artifact.includes('timestamp(3)') &&
@@ -468,18 +542,41 @@ function main() {
     artifact.includes('DROP TABLE IF EXISTS pg_temp.ph3a_state;') &&
     artifact.includes('kept for the whole session (NOT ON COMMIT DROP)'));
   check('artifact: Section D prologue makes a split session plan-able and SKIP-safe (round 4)',
-    artifact.includes('D0 — session prologue') &&
+    /D0 . session prologue/.test(artifact) && // dash-agnostic: the artifact uses an em dash
     artifact.includes("CREATE TEMP TABLE ph3a_state AS SELECT ''UNKNOWN'' AS state") &&
     artifact.includes('CREATE FUNCTION pg_temp.ph3a_checks_ok()') &&
     artifact.includes('CREATE FUNCTION pg_temp.ph3a_idxs_ok()') &&
     artifact.includes("(SELECT state FROM pg_temp.ph3a_state) = 'UNKNOWN'") &&
-    (artifact.match(/SKIP \(run Sections A-D in one session\)/g) ?? []).length === 11);
+    // exactly the 11 gated rows inside Section D carry the SKIP branch (the
+    // header quotes the same message when documenting the split flow)
+    (artifact.slice(bannerAt('D'), bannerAt('E')).match(/SKIP \(run Sections A-D in one session\)/g) ?? []).length === 11);
   check('storage unit: "Aurelia\'s binary MB convention" documented in artifact + code, values unchanged (round 4)',
     artifact.includes("Aurelia's binary MB convention") &&
     artifact.includes('1 MB = 1,048,576 bytes') &&
     read('src/lib/entitlements.ts').includes("Aurelia's binary MB convention") &&
     read('src/lib/subscription.ts').includes("Aurelia's binary MB convention") &&
     artifact.includes('APPROVED VALUES UNCHANGED (500 / 5120 / 20480)'));
+
+  // --------------------------------- final pass: operator instructions (§3)
+  const psqlCmds = artifact.split('\n').filter((l) => l.includes('psql "$DATABASE_URL"'));
+  const slicerSrc = read('docs/migrations/ph3a-slice.awk');
+  check('artifact: operator instructions unambiguous — this file owns its transaction, no --single-transaction on any command, ON_ERROR_STOP everywhere (final pass)',
+    psqlCmds.length === 4 &&
+    psqlCmds.every((l) => l.includes('-v ON_ERROR_STOP=1') && !l.includes('--single-transaction')) &&
+    artifact.includes('DO NOT pass --single-transaction to psql') &&
+    artifact.includes('THIS FILE OWNS ITS OWN') &&
+    artifact.includes('a partially committed schema is not'));
+  check('artifact: exact pre-flight / migration / post-flight commands slice Sections 0, A-C and D, and never Section E (final pass)',
+    artifact.includes('-v a="SECTION 0" -v b="SECTION A"') &&
+    artifact.includes('-v a="SECTION A" -v b="SECTION D"') &&
+    artifact.includes('-v a="SECTION D" -v b="SECTION E"') &&
+    !psqlCmds.some((l) => l.includes('a="SECTION E"')) &&
+    artifact.includes('ph3a-slice.awk') &&
+    slicerSrc.includes('index($0, " * SECTION ") == 1') &&
+    slicerSrc.includes('if (f && index($0, b)) { exit }') &&
+    slicerSrc.includes('index($0, "/*") == 1') &&
+    slicerSrc.includes('print "/*"') &&
+    slicerSrc.includes('Section E (rollback) is deliberately not sliceable'));
 
   const seedValues = (key: string): string[] => {
     const re = new RegExp(`'${key.replace(/\./g, '\\.')}\\s*'\\s*,\\s*(true|false)\\s*,\\s*(NULL::int|\\d+)`, 'g');
@@ -512,8 +609,8 @@ function main() {
     artifact.includes('20480') && artifact.includes('overflows the INTEGER') &&
     artifact.includes('converts to bytes at the enforcement'));
   const unitFiles = {
-    body: artifact.slice(artifact.indexOf('SECTION B'), artifact.indexOf('SECTION E')),
-    header: artifact.slice(0, artifact.indexOf('SECTION B')),
+    body: artifact.slice(bannerAt('B'), bannerAt('E')),
+    header: artifact.slice(0, bannerAt('B')),
     registry: read('src/lib/entitlements.ts'),
     enforcement: read('src/lib/subscription.ts'),
     ui: read('src/components/subscription-panels.tsx'),
@@ -541,7 +638,7 @@ function main() {
   check('artifact: idempotent DDL (IF NOT EXISTS / ON CONFLICT / duplicate_object / existence-guarded ADDs)',
     artifact.includes('CREATE TABLE IF NOT EXISTS') && artifact.includes('ON CONFLICT') &&
     artifact.includes('WHEN duplicate_object') && artifact.includes('ph3a_has_con'));
-  const preRollback = artifact.split('SECTION E')[0].replace(/^--.*$/gm, '');
+  const preRollback = artifact.slice(0, bannerAt('E')).replace(/^--.*$/gm, '');
   const newTableRe = /ALTER TABLE "(Plan|PlanFeature|Subscription|SubscriptionPayment|SubscriptionEvent|EntitlementOverride)"/;
   const badWriteLine = preRollback.split('\n').find((l) =>
     /^\s*(DELETE|UPDATE)\b/.test(l) ||
